@@ -102,6 +102,7 @@ func newBogotaInstructionSet() JumpTable {
 	instructionSet := newAmsterdamInstructionSet()
 	enable8141(&instructionSet) // EIP-8141 frame transaction opcodes
 	enable7906(&instructionSet) // EIP-7906 transaction assertions
+	enable7851(&instructionSet) // EIP-7851 SETSELFDELEGATE
 	return validate(instructionSet)
 }
 

@@ -294,6 +294,9 @@ func ValidateTransactionWithState(tx *types.Transaction, signer types.Signer, op
 		log.Error("Transaction sender recovery failed", "err", err)
 		return err
 	}
+	if tx.Type() != types.FrameTxType && types.IsECDSADisabledDelegation(opts.State.GetCode(from)) {
+		return fmt.Errorf("%w: address %v", core.ErrSenderECDSADisabled, from.Hex())
+	}
 	next := opts.State.GetNonce(from)
 	if next > tx.Nonce() {
 		return fmt.Errorf("%w: next nonce %v, tx nonce %v", core.ErrNonceTooLow, next, tx.Nonce())

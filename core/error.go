@@ -104,6 +104,10 @@ var (
 	// ErrSenderNoEOA is returned if the sender of a transaction is a contract.
 	ErrSenderNoEOA = errors.New("sender not an eoa")
 
+	// ErrSenderECDSADisabled is returned if an ECDSA-authenticated transaction
+	// is sent from an account that disabled its ECDSA authority (EIP-7851).
+	ErrSenderECDSADisabled = errors.New("sender ecdsa authority disabled")
+
 	// -- EIP-4844 errors --
 
 	// ErrBlobFeeCapTooLow is returned if the transaction fee cap is less than the
@@ -139,6 +143,7 @@ var (
 	ErrAuthorizationNonceOverflow      = errors.New("EIP-7702 authorization nonce > 64 bit")
 	ErrAuthorizationInvalidSignature   = errors.New("EIP-7702 authorization has invalid signature")
 	ErrAuthorizationDestinationHasCode = errors.New("EIP-7702 authorization destination is a contract")
+	ErrAuthorizationECDSADisabled      = errors.New("EIP-7702 authority has disabled ecdsa authority")
 	ErrAuthorizationNonceMismatch      = errors.New("EIP-7702 authorization nonce does not match current account nonce")
 
 	// ErrOutOfGasRuntime is returned when the transaction's gas budget cannot

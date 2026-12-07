@@ -676,6 +676,9 @@ func (st *stateTransition) preCheck(rules params.Rules) error {
 			if len(code) > 0 && !delegated {
 				return fmt.Errorf("%w: address %v, len(code): %d", ErrSenderNoEOA, msg.From.Hex(), len(code))
 			}
+			if types.IsECDSADisabledDelegation(code) {
+				return fmt.Errorf("%w: address %v", ErrSenderECDSADisabled, msg.From.Hex())
+			}
 		}
 	}
 	// Make sure that transaction gasFeeCap is greater than the baseFee (post london)
@@ -1300,6 +1303,9 @@ func (st *stateTransition) validateAuthorization(auth *types.SetCodeAuthorizatio
 	code := st.state.GetCode(authority)
 	if _, ok := types.ParseDelegation(code); len(code) != 0 && !ok {
 		return authority, ErrAuthorizationDestinationHasCode
+	}
+	if types.IsECDSADisabledDelegation(code) {
+		return authority, ErrAuthorizationECDSADisabled
 	}
 	if have := st.state.GetNonce(authority); have != auth.Nonce {
 		return authority, ErrAuthorizationNonceMismatch

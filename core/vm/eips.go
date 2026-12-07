@@ -666,6 +666,16 @@ func enable8141(jt *JumpTable) {
 	}
 }
 
+// enable7851 enables the EIP-7851 SETSELFDELEGATE instruction.
+func enable7851(jt *JumpTable) {
+	jt[SETSELFDELEGATE] = &operation{
+		execute:     opSetSelfDelegate,
+		constantGas: params.SetSelfDelegateGas,
+		minStack:    minStack(1, 1),
+		maxStack:    maxStack(1, 1),
+	}
+}
+
 // enable7906 enables transaction assertions within POST_TX frames.
 func enable7906(jt *JumpTable) {
 	jt[TXTRACE] = &operation{

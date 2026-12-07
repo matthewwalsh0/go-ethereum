@@ -225,6 +225,10 @@ const (
 	TXTRACE       OpCode = 0xb6
 	TXDIFF        OpCode = 0xb7
 	EVENTDATACOPY OpCode = 0xb8
+
+	// SETSELFDELEGATE (EIP-7851). The EIP leaves the opcode TBD; this
+	// experimental bogota build uses 0xb9.
+	SETSELFDELEGATE OpCode = 0xb9
 )
 
 // 0xd0 range - eof operations.
@@ -444,6 +448,8 @@ var opCodeToString = [256]string{
 	TXDIFF:        "TXDIFF",
 	EVENTDATACOPY: "EVENTDATACOPY",
 
+	SETSELFDELEGATE: "SETSELFDELEGATE",
+
 	// 0xd range - eof ops.
 	DATALOAD:  "DATALOAD",
 	DATALOADN: "DATALOADN",
@@ -643,6 +649,7 @@ var stringToOp = map[string]OpCode{
 	"TXTRACE":         TXTRACE,
 	"TXDIFF":          TXDIFF,
 	"EVENTDATACOPY":   EVENTDATACOPY,
+	"SETSELFDELEGATE": SETSELFDELEGATE,
 	"DATALOAD":        DATALOAD,
 	"DATALOADN":       DATALOADN,
 	"DATASIZE":        DATASIZE,

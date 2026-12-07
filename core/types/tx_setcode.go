@@ -33,17 +33,34 @@ import (
 // another account.
 var DelegationPrefix = []byte{0xef, 0x01, 0x00}
 
-// ParseDelegation tries to parse the address from a delegation slice.
+// ECDSADisabledDelegationPrefix denotes a delegation whose account has
+// permanently disabled its ECDSA authority (EIP-7851).
+var ECDSADisabledDelegationPrefix = []byte{0xef, 0x01, 0x01}
+
+// ParseDelegation tries to parse the address from a delegation slice. Both
+// ECDSA-enabled and ECDSA-disabled (EIP-7851) delegations are accepted.
 func ParseDelegation(b []byte) (common.Address, bool) {
-	if len(b) != 23 || !bytes.HasPrefix(b, DelegationPrefix) {
+	if len(b) != 23 || (!bytes.HasPrefix(b, DelegationPrefix) && !bytes.HasPrefix(b, ECDSADisabledDelegationPrefix)) {
 		return common.Address{}, false
 	}
 	return common.BytesToAddress(b[len(DelegationPrefix):]), true
 }
 
+// IsECDSADisabledDelegation reports whether the code is an EIP-7851
+// ECDSA-disabled delegation indicator.
+func IsECDSADisabledDelegation(b []byte) bool {
+	return len(b) == 23 && bytes.HasPrefix(b, ECDSADisabledDelegationPrefix)
+}
+
 // AddressToDelegation adds the delegation prefix to the specified address.
 func AddressToDelegation(addr common.Address) []byte {
 	return append(DelegationPrefix, addr.Bytes()...)
+}
+
+// AddressToECDSADisabledDelegation adds the EIP-7851 ECDSA-disabled
+// delegation prefix to the specified address.
+func AddressToECDSADisabledDelegation(addr common.Address) []byte {
+	return append(bytes.Clone(ECDSADisabledDelegationPrefix), addr.Bytes()...)
 }
 
 // SetCodeTx implements the EIP-7702 transaction type which temporarily installs
