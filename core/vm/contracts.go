@@ -171,6 +171,14 @@ var PrecompiledContractsOsaka = PrecompiledContracts{
 	common.BytesToAddress([]byte{0x1, 0x00}): &p256Verify{},
 }
 
+// PrecompiledContractsBogota contains the Osaka precompiles plus the
+// experimental ML-DSA-44 verifier.
+var PrecompiledContractsBogota = func() PrecompiledContracts {
+	contracts := maps.Clone(PrecompiledContractsOsaka)
+	contracts[MLDSAVerifyAddress] = &mldsaVerify{}
+	return contracts
+}()
+
 // PrecompiledContractsP256Verify contains the precompiled Ethereum
 // contract specified in EIP-7212. This is exported for testing purposes.
 var PrecompiledContractsP256Verify = PrecompiledContracts{
@@ -178,6 +186,7 @@ var PrecompiledContractsP256Verify = PrecompiledContracts{
 }
 
 var (
+	PrecompiledAddressesBogota    []common.Address
 	PrecompiledAddressesOsaka     []common.Address
 	PrecompiledAddressesPrague    []common.Address
 	PrecompiledAddressesCancun    []common.Address
@@ -209,6 +218,9 @@ func init() {
 	for k := range PrecompiledContractsOsaka {
 		PrecompiledAddressesOsaka = append(PrecompiledAddressesOsaka, k)
 	}
+	for k := range PrecompiledContractsBogota {
+		PrecompiledAddressesBogota = append(PrecompiledAddressesBogota, k)
+	}
 }
 
 // activePrecompiledContracts returns a pointer to the precompile set variable
@@ -219,7 +231,7 @@ func activePrecompiledContracts(rules params.Rules) *PrecompiledContracts {
 	case rules.IsUBT:
 		return &PrecompiledContractsVerkle
 	case rules.IsBogota:
-		return &PrecompiledContractsOsaka
+		return &PrecompiledContractsBogota
 	case rules.IsOsaka:
 		return &PrecompiledContractsOsaka
 	case rules.IsPrague:
@@ -246,7 +258,7 @@ func ActivePrecompiledContracts(rules params.Rules) PrecompiledContracts {
 func ActivePrecompiles(rules params.Rules) []common.Address {
 	switch {
 	case rules.IsBogota:
-		return PrecompiledAddressesOsaka
+		return PrecompiledAddressesBogota
 	case rules.IsOsaka:
 		return PrecompiledAddressesOsaka
 	case rules.IsPrague:
