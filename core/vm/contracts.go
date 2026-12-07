@@ -17,6 +17,7 @@
 package vm
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
@@ -34,6 +35,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/bitutil"
 	"github.com/ethereum/go-ethereum/core/tracing"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/crypto/blake2b"
 	"github.com/ethereum/go-ethereum/crypto/bn256"
@@ -308,11 +310,41 @@ func RunPrecompiledContract(stateDB StateDB, p PrecompiledContract, address comm
 			if err == nil && len(output) <= maxCacheablePrecompileOutput {
 				cache.store(scope, key, output)
 			}
-			return output, gas, err
+			return restrictEcrecover(stateDB, p, output, gas, err, rules)
 		}
 	}
 	output, err := p.Run(input)
-	return output, gas, err
+	return restrictEcrecover(stateDB, p, output, gas, err, rules)
+}
+
+// restrictEcrecover applies the EIP-8151 account code check to a successful
+// ecrecover result on bogota: the recovered address is only returned if its
+// raw code is empty or exactly an EIP-7702 (0xef0100) delegation indicator.
+// Any other code, including the EIP-7851 ECDSA-disabled indicator 0xef0101,
+// yields empty output. Runs after the pure result cache, as it reads state.
+//
+// Experimental: the EIP-7928 block access list read and the EIP-8141
+// mempool signer dependency rules are not implemented.
+func restrictEcrecover(stateDB StateDB, p PrecompiledContract, output []byte, gas GasBudget, err error, rules params.Rules) ([]byte, GasBudget, error) {
+	if _, ok := p.(*ecrecover); !ok || !rules.IsBogota || err != nil || len(output) != 32 {
+		return output, gas, err
+	}
+	recovered := common.BytesToAddress(output)
+	cost := params.WarmStorageReadCostEIP2929
+	if stateDB.AddressInAccessList(recovered) {
+		cost += params.WarmStorageReadCostEIP2929
+	} else {
+		cost += params.ColdAccountAccessAmsterdam
+	}
+	if _, ok := gas.ChargeExecution(cost); !ok {
+		return nil, gas, ErrOutOfGas
+	}
+	stateDB.AddAddressToAccessList(recovered)
+	code := stateDB.GetCode(recovered)
+	if len(code) == 0 || (len(code) == 23 && bytes.HasPrefix(code, types.DelegationPrefix)) {
+		return output, gas, nil
+	}
+	return nil, gas, nil
 }
 
 // ecrecover implemented as a native contract.
