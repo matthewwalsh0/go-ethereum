@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"github.com/ethereum/go-ethereum/log"
 	"math"
 	"math/big"
 
@@ -311,6 +312,7 @@ func simulate(config *params.ChainConfig, head *types.Header, statedb *state.Sta
 		// A failed top-level frame already rejects the prefix.
 		OnExit: func(depth int, output []byte, gasUsed uint64, err error, reverted bool) {
 			if depth >= 1 && (errors.Is(err, vm.ErrOutOfGas) || errors.Is(err, vm.ErrCodeStoreOutOfGas)) {
+				log.Debug("Frame prefix nested call out of gas", "depth", depth, "gasUsed", gasUsed, "err", err)
 				reject("out of gas in nested call")
 			}
 		},
