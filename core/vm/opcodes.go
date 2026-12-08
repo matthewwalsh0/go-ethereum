@@ -213,6 +213,9 @@ const (
 	LOG4
 )
 
+// SETCODEFROM (EIP-8298).
+const SETCODEFROM OpCode = 0xa7
+
 // 0xaa and 0xb0 range - frame transaction operations (EIP-8141).
 const (
 	APPROVE       OpCode = 0xaa
@@ -449,6 +452,7 @@ var opCodeToString = [256]string{
 	EVENTDATACOPY: "EVENTDATACOPY",
 
 	SETSELFDELEGATE: "SETSELFDELEGATE",
+	SETCODEFROM:     "SETCODEFROM",
 
 	// 0xd range - eof ops.
 	DATALOAD:  "DATALOAD",
@@ -650,6 +654,7 @@ var stringToOp = map[string]OpCode{
 	"TXDIFF":          TXDIFF,
 	"EVENTDATACOPY":   EVENTDATACOPY,
 	"SETSELFDELEGATE": SETSELFDELEGATE,
+	"SETCODEFROM":     SETCODEFROM,
 	"DATALOAD":        DATALOAD,
 	"DATALOADN":       DATALOADN,
 	"DATASIZE":        DATASIZE,

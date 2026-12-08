@@ -676,6 +676,16 @@ func enable7851(jt *JumpTable) {
 	}
 }
 
+// enable8298 enables the EIP-8298 SETCODEFROM instruction.
+func enable8298(jt *JumpTable) {
+	jt[SETCODEFROM] = &operation{
+		execute:    opSetCodeFrom,
+		dynamicGas: gasSetCodeFrom,
+		minStack:   minStack(1, 1),
+		maxStack:   maxStack(1, 1),
+	}
+}
+
 // enable7906 enables transaction assertions within POST_TX frames.
 func enable7906(jt *JumpTable) {
 	jt[TXTRACE] = &operation{
