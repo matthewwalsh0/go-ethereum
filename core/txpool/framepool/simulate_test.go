@@ -389,6 +389,54 @@ func TestSimulationDeploy(t *testing.T) {
 	}
 }
 
+// The canonical Keystore may initialize the sender's actors while creating it
+// in the deploy frame, but not write its storage in other frames.
+func TestSimulationKeystoreCreateAccount(t *testing.T) {
+	runtime := approveCode(program.New(), types.ApproveExecutionAndPayment)
+	initcode := program.New().ReturnViaCodeCopy(runtime).Bytes()
+	salt := common.HexToHash("0xab")
+	sender := crypto.CreateAddress2(params.KeystoreAddress, salt, crypto.Keccak256(initcode))
+	slot := common.HexToHash("0x42")
+	createAccount := program.New().Sstore(slot, 1).Create2(initcode, salt).Op(vm.POP).Bytes()
+	defer func(hash common.Hash) { params.KeystoreCodeHash = hash }(params.KeystoreCodeHash)
+	for _, tc := range []struct {
+		name      string
+		canonical bool
+		want      error
+	}{
+		{"canonical", true, nil},
+		{"non-canonical", false, ErrTraceViolation},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			params.KeystoreCodeHash = common.Hash{}
+			if tc.canonical {
+				params.KeystoreCodeHash = crypto.Keccak256Hash(createAccount)
+			}
+			keystore := params.KeystoreAddress
+			frames := []types.Frame{{Mode: types.ModeDefault, Target: &keystore, GasLimits: types.Limits{Execution: 50_000, State: 500_000}, Value: new(uint256.Int)}, verifyFrame(types.ApproveExecutionAndPayment)}
+			result, err := runSimulation(t, sender, frames, map[common.Address][]byte{keystore: createAccount})
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("got %v, want %v", err, tc.want)
+			}
+			if err != nil {
+				return
+			}
+			if _, ok := result.dependencies.slots[storageLocation{keystore, slot}]; !ok {
+				t.Fatal("missing written keystore slot")
+			}
+		})
+	}
+	t.Run("verify frame write", func(t *testing.T) {
+		store := program.New().Sstore(slot, 1).Op(vm.STOP).Bytes()
+		params.KeystoreCodeHash = crypto.Keccak256Hash(store)
+		code := approveCode(program.New().Call(nil, params.KeystoreAddress, 0, 0, 0, 0, 0).Op(vm.POP), types.ApproveExecutionAndPayment)
+		_, err := runSimulation(t, simulationSender, []types.Frame{verifyFrame(types.ApproveExecutionAndPayment)}, map[common.Address][]byte{simulationSender: code, params.KeystoreAddress: store})
+		if !errors.Is(err, ErrTraceViolation) {
+			t.Fatalf("got %v, want %v", err, ErrTraceViolation)
+		}
+	})
+}
+
 func TestSimulationExpiry(t *testing.T) {
 	for _, tc := range []struct {
 		name     string

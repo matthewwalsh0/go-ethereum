@@ -178,8 +178,8 @@ func simulate(config *params.ChainConfig, head *types.Header, statedb *state.Sta
 		ctx.Random = &head.MixDigest
 	}
 	// A frame account may authenticate with the canonical EIP-8130 Keystore,
-	// whose storage reads are tracked like the sender's, as its native
-	// mempool integration allows.
+	// and be created by it in the deploy frame, whose storage accesses are
+	// tracked like the sender's, as its native mempool integration allows.
 	canonicalKeystore := statedb.GetCodeHash(params.KeystoreAddress) == params.KeystoreCodeHash
 	precompiles := make(map[common.Address]struct{})
 	for _, address := range vm.ActivePrecompiles(config.Rules(head.Number, ctx.Random != nil, head.Time)) {
@@ -278,7 +278,9 @@ func simulate(config *params.ChainConfig, head *types.Header, statedb *state.Sta
 					}
 					break
 				}
-				if op == vm.SLOAD && canonicalKeystore && scope.Address() == params.KeystoreAddress {
+				// The deploy frame may create the sender with the Keystore's
+				// createAccount, which initializes the sender's actors.
+				if canonicalKeystore && scope.Address() == params.KeystoreAddress && (op == vm.SLOAD || frame == prefix.DeployFrame) {
 					if stack := scope.StackData(); len(stack) > 0 {
 						deps.slots[storageLocation{params.KeystoreAddress, common.Hash(stack[len(stack)-1].Bytes32())}] = common.Hash{}
 					}
