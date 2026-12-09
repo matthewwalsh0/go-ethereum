@@ -151,6 +151,41 @@ func TestSimulationStorageAndTargets(t *testing.T) {
 	}
 }
 
+// Storage of the canonical EIP-8130 Keystore is readable and tracked; other
+// code at its address is foreign storage.
+func TestSimulationKeystoreStorage(t *testing.T) {
+	slot := common.HexToHash("0x42")
+	load := program.New().Push(slot).Op(vm.SLOAD, vm.POP, vm.STOP).Bytes()
+	code := approveCode(program.New().Call(nil, params.KeystoreAddress, 0, 0, 0, 0, 0).Op(vm.POP), types.ApproveExecutionAndPayment)
+	defer func(hash common.Hash) { params.KeystoreCodeHash = hash }(params.KeystoreCodeHash)
+	for _, tc := range []struct {
+		name      string
+		canonical bool
+		want      error
+	}{
+		{"canonical", true, nil},
+		{"non-canonical", false, ErrTraceViolation},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			params.KeystoreCodeHash = common.Hash{}
+			if tc.canonical {
+				params.KeystoreCodeHash = crypto.Keccak256Hash(load)
+			}
+			codes := map[common.Address][]byte{simulationSender: code, params.KeystoreAddress: load}
+			result, err := runSimulation(t, simulationSender, []types.Frame{verifyFrame(types.ApproveExecutionAndPayment)}, codes)
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("got %v, want %v", err, tc.want)
+			}
+			if err != nil {
+				return
+			}
+			if _, ok := result.dependencies.slots[storageLocation{params.KeystoreAddress, slot}]; !ok {
+				t.Fatal("missing keystore slot")
+			}
+		})
+	}
+}
+
 // EXTCODEHASH of a codeless precompile is zero exactly when the account is
 // EIP-161 empty, so its existence is recorded; a contract's hash depends only
 // on its code.

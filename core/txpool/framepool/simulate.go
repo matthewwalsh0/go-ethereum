@@ -177,6 +177,10 @@ func simulate(config *params.ChainConfig, head *types.Header, statedb *state.Sta
 	if ctx.Difficulty.Sign() == 0 {
 		ctx.Random = &head.MixDigest
 	}
+	// A frame account may authenticate with the canonical EIP-8130 Keystore,
+	// whose storage reads are tracked like the sender's, as its native
+	// mempool integration allows.
+	canonicalKeystore := statedb.GetCodeHash(params.KeystoreAddress) == params.KeystoreCodeHash
 	precompiles := make(map[common.Address]struct{})
 	for _, address := range vm.ActivePrecompiles(config.Rules(head.Number, ctx.Random != nil, head.Time)) {
 		precompiles[address] = struct{}{}
@@ -271,6 +275,12 @@ func simulate(config *params.ChainConfig, head *types.Header, statedb *state.Sta
 						if _, ok := deps.slots[storageLocation{params.RecentRootAddress, common.Hash(stack[len(stack)-1].Bytes32())}]; !ok {
 							reject("undeclared recent root storage read")
 						}
+					}
+					break
+				}
+				if op == vm.SLOAD && canonicalKeystore && scope.Address() == params.KeystoreAddress {
+					if stack := scope.StackData(); len(stack) > 0 {
+						deps.slots[storageLocation{params.KeystoreAddress, common.Hash(stack[len(stack)-1].Bytes32())}] = common.Hash{}
 					}
 					break
 				}
