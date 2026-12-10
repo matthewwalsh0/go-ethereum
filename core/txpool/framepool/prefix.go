@@ -29,7 +29,7 @@ import (
 
 // Public-mempool policy limits from EIP-8141 (not consensus parameters).
 // MaxVerifyGas is raised from 100k on the devnet so a post-quantum account
-// can be created by the EIP-8130 Keystore and verify a leanSPHINCS signature
+// can be created by the EIP-8130 Keystore and verify a post-quantum signature
 // in the same prefix.
 const (
 	MaxVerifyGas                            uint64 = 150_000

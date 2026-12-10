@@ -174,11 +174,10 @@ var PrecompiledContractsOsaka = PrecompiledContracts{
 }
 
 // PrecompiledContractsBogota contains the Osaka precompiles plus the
-// experimental ML-DSA-44 and leanSPHINCS verifiers.
+// experimental ML-DSA-44 verifier.
 var PrecompiledContractsBogota = func() PrecompiledContracts {
 	contracts := maps.Clone(PrecompiledContractsOsaka)
 	contracts[MLDSAVerifyAddress] = &mldsaVerify{}
-	contracts[LeanSphincsVerifyAddress] = &leanSphincsVerify{}
 	return contracts
 }()
 
