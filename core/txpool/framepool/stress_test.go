@@ -73,7 +73,6 @@ var stressAddErrors = []error{
 	txpool.ErrReplaceUnderpriced, txpool.ErrTxGasPriceTooLow, txpool.ErrUnderpriced,
 	ErrSenderPending, ErrHeadChanged, ErrClosed, ErrTraceViolation,
 	core.ErrInsufficientFunds, core.ErrNonceTooLow, core.ErrNonceTooHigh, core.ErrFrameTxInvalidExecution,
-	types.ErrFrameTxInvalidSignature, types.ErrFrameTxSignerMismatch,
 }
 
 // auditReserver records double holds and releases of the pool's own senders,
@@ -249,7 +248,7 @@ func newPoolStress(t *testing.T, seed uint64) *poolStress {
 	}
 	// Delay some state openings to widen the windows between an admission's
 	// head snapshot and its commit, and between a reset's phases.
-	chain.setHook(func(*types.Header) {
+	chain.setHook(func(common.Hash) {
 		if rand.IntN(4) == 0 {
 			time.Sleep(time.Duration(rand.IntN(500)) * time.Microsecond)
 		}
@@ -324,9 +323,13 @@ func (s *poolStress) replacement(rng *rand.Rand, bump bool) *types.Transaction {
 
 func (s *poolStress) forged(rng *rand.Rand) *types.Transaction {
 	inner := poolTxData(s.fresh(rng, nil))
-	sig := &inner.Signatures[rng.IntN(len(inner.Signatures))]
-	sig.Signature = slices.Clone(sig.Signature)
-	sig.Signature[1+rng.IntN(64)] ^= 0x01
+	prefix, err := ClassifyPrefix(inner.Frames, inner.Sender)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	frame := &inner.Frames[rng.IntN(prefix.ProofFrames)]
+	frame.Data = slices.Clone(frame.Data)
+	frame.Data[params.FrameTxClaimLength+1+rng.IntN(64)] ^= 0x01
 	return types.NewTx(inner)
 }
 
@@ -334,7 +337,7 @@ func (s *poolStress) forged(rng *rand.Rand) *types.Transaction {
 // and then fails; every variant has a unique hash.
 func (s *poolStress) burner(rng *rand.Rand) *types.Transaction {
 	return signedPoolTx(s.t, stressBurner, 0, s.nonce(stressBurner), 20+rng.Uint64N(1000), 1+rng.Uint64N(6), nil, func(tx *types.FrameTx) {
-		tx.Frames[0].GasLimits.Execution = MaxVerifyGas - types.FrameTxSignatureGas(&tx.Signatures[0])
+		tx.Frames[len(tx.Frames)-1].GasLimits.Execution = MaxVerifyGas - tx.Frames[0].GasLimits.Execution
 	})
 }
 
@@ -626,7 +629,7 @@ func (s *poolStress) chainStep(rng *rand.Rand) {
 // buildBlock includes some carried and pending transactions, applies random
 // dependency changes and attaches an exact access list, or none at all.
 func (s *poolStress) buildBlock(rng *rand.Rand, parent *types.Header, carry []*types.Transaction) *types.Header {
-	scratch, err := s.chain.StateAt(parent)
+	scratch, err := s.chain.StateAt(parent.Root, parent.Number, parent.Time)
 	if err != nil {
 		s.fail("state at %d: %v", parent.Number, err)
 		return parent
@@ -668,7 +671,7 @@ func (s *poolStress) buildBlock(rng *rand.Rand, parent *types.Header, carry []*t
 		if scratch.GetNonce(sender) != tx.Nonce() {
 			continue
 		}
-		prefix, err := ClassifyPrefix(tx.Frames(), sender, tx.FrameSignatures())
+		prefix, err := ClassifyPrefix(tx.Frames(), sender)
 		if err != nil {
 			s.fail("pooled transaction %v has no prefix: %v", tx.Hash(), err)
 			continue
@@ -790,7 +793,7 @@ func (s *poolStress) checkpoint(t *testing.T) {
 	if head != s.head {
 		t.Fatalf("seed %d: pool head %d differs from reset head %d", s.seed, head.Number, s.head.Number)
 	}
-	statedb, err := s.chain.StateAt(head)
+	statedb, err := s.chain.StateAt(head.Root, head.Number, head.Time)
 	if err != nil {
 		t.Fatal(err)
 	}

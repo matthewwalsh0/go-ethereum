@@ -40,6 +40,10 @@ const (
 	// Any packet exceeding this limit must be rejected.
 	maxPacketSize = 10 * 1024 * 1024
 
+	// receiptsEnvelopeReserve is the space reserved from maxPacketSize for the
+	// receipts packet envelope.
+	receiptsEnvelopeReserve = 32
+
 	// maxHeadersServe is the maximum number of block headers to serve. This number
 	// is there to limit the number of disk lookups.
 	maxHeadersServe = 1024
@@ -57,6 +61,15 @@ const (
 
 	// maxBALsServe is the maximum number of block access lists to serve.
 	maxBALsServe = 1024
+
+	// maxPooledTxServe is the maximum number of pooled transaction lookups to
+	// perform per request. Lookups for unknown hashes do not contribute to the
+	// response size, so this number is there to bound the work done on requests
+	// stuffed with junk hashes.
+	maxPooledTxServe = 4096
+
+	// maxCellsServe is the maximum number of cell lookups to perform per request.
+	maxCellsServe = 4096
 )
 
 // Handler is a callback to invoke from an outside runner after the boilerplate

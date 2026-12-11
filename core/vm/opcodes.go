@@ -213,9 +213,6 @@ const (
 	LOG4
 )
 
-// SETCODEFROM (EIP-8298).
-const SETCODEFROM OpCode = 0xa7
-
 // 0xaa and 0xb0 range - frame transaction operations (EIP-8141).
 const (
 	APPROVE       OpCode = 0xaa
@@ -223,15 +220,12 @@ const (
 	FRAMEDATALOAD OpCode = 0xb1
 	FRAMEDATACOPY OpCode = 0xb2
 	FRAMEPARAM    OpCode = 0xb3
-	SIGPARAM      OpCode = 0xb4
-	SIGDATACOPY   OpCode = 0xb5
-	TXTRACE       OpCode = 0xb6
-	TXDIFF        OpCode = 0xb7
-	EVENTDATACOPY OpCode = 0xb8
+	HASCLAIM      OpCode = 0xb4
+)
 
-	// SETSELFDELEGATE (EIP-7851). The EIP leaves the opcode TBD; this
-	// experimental bogota build uses 0xb9.
-	SETSELFDELEGATE OpCode = 0xb9
+// 0xa7 - delegation operations.
+const (
+	SETSELFDELEGATE OpCode = 0xa7
 )
 
 // 0xd0 range - eof operations.
@@ -445,14 +439,10 @@ var opCodeToString = [256]string{
 	FRAMEDATALOAD: "FRAMEDATALOAD",
 	FRAMEDATACOPY: "FRAMEDATACOPY",
 	FRAMEPARAM:    "FRAMEPARAM",
-	SIGPARAM:      "SIGPARAM",
-	SIGDATACOPY:   "SIGDATACOPY",
-	TXTRACE:       "TXTRACE",
-	TXDIFF:        "TXDIFF",
-	EVENTDATACOPY: "EVENTDATACOPY",
+	HASCLAIM:      "HASCLAIM",
 
+	// 0xa7 - delegation ops.
 	SETSELFDELEGATE: "SETSELFDELEGATE",
-	SETCODEFROM:     "SETCODEFROM",
 
 	// 0xd range - eof ops.
 	DATALOAD:  "DATALOAD",
@@ -648,13 +638,8 @@ var stringToOp = map[string]OpCode{
 	"FRAMEDATALOAD":   FRAMEDATALOAD,
 	"FRAMEDATACOPY":   FRAMEDATACOPY,
 	"FRAMEPARAM":      FRAMEPARAM,
-	"SIGPARAM":        SIGPARAM,
-	"SIGDATACOPY":     SIGDATACOPY,
-	"TXTRACE":         TXTRACE,
-	"TXDIFF":          TXDIFF,
-	"EVENTDATACOPY":   EVENTDATACOPY,
+	"HASCLAIM":        HASCLAIM,
 	"SETSELFDELEGATE": SETSELFDELEGATE,
-	"SETCODEFROM":     SETCODEFROM,
 	"DATALOAD":        DATALOAD,
 	"DATALOADN":       DATALOADN,
 	"DATASIZE":        DATASIZE,

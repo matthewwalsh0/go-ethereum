@@ -31,20 +31,21 @@ const (
 	MaxTxGas      uint64 = 1 << 24   // Maximum transaction gas limit after eip-7825 (16,777,216).
 	MaxTxTotalGas uint64 = 1<<32 - 1 // Maximum total transaction gas limit after eip-8037 (4,294,967,295).
 
-	FrameTxIntrinsicGas    uint64 = 12000 // Base intrinsic cost of an EIP-8141 frame transaction (EIP-2780 TX_BASE_COST).
-	FrameTxPerFrameGas     uint64 = 475   // Fixed cost per frame in an EIP-8141 frame transaction.
-	FrameTxMaxFrames              = 64    // Maximum number of frames in an EIP-8141 frame transaction.
-	FrameTxSecp256k1SigGas uint64 = 2800  // Gas charged for validating a secp256k1 signature entry (EIP-8141).
-	FrameTxP256SigGas      uint64 = 6700  // Gas charged for validating a P-256 signature entry (EIP-8141).
-	FrameTxArbitrarySigGas uint64 = 100   // Gas charged per ARBITRARY signature entry (EIP-8141).
-	FrameTxExpiryDataLen          = 8     // Required calldata length of an expiry verifier frame (EIP-8141).
-	FrameTxMaxNonceKeys           = 16    // Maximum number of nonce keys a frame transaction may select (EIP-8250).
+	FrameTxIntrinsicGas  uint64 = 12000 // Base intrinsic cost of an EIP-8141 frame transaction (EIP-2780 TX_BASE_COST).
+	FrameTxPerFrameGas   uint64 = 475   // Fixed cost per frame in an EIP-8141 frame transaction.
+	FrameTxMaxFrames            = 64    // Maximum number of frames in an EIP-8141 frame transaction.
+	FrameTxExpiryDataLen        = 8     // Required calldata length of an expiry verifier frame (EIP-8141).
+	FrameTxClaimLength          = 64    // Length of the claim, key || msg, leading a PROOF frame's data (EIP-8141).
 
-	// FrameTxKeyedNonceAccessGas is the intrinsic cost of each non-zero nonce
-	// key of a frame transaction: the cold read and the write of its nonce
-	// manager slot, which the protocol performs outside the access lists and
-	// SSTORE pricing (EIP-8250, COLD_STORAGE_ACCESS + STORAGE_WRITE).
-	FrameTxKeyedNonceAccessGas = ColdStorageAccessAmsterdam + StorageWriteAmsterdam
+	// Gas the protocol verifiers of EIP-8141 charge a PROOF frame on every
+	// input, after the frame's entry access charge.
+	Secp256k1VerifierGas   uint64 = 3000
+	P256VerifierGas        uint64 = 6900
+	LeanSphincsVerifierGas uint64 = 13200
+
+	// Gas of the PoC protocol verifiers, not part of EIP-8141.
+	MLDSA44VerifierGas        uint64 = 4500
+	SLHDSASHA2128sVerifierGas uint64 = 30000
 
 	MaximumExtraDataSize  uint64 = 32    // Maximum size extra data may be after Genesis.
 	CallValueTransferGas  uint64 = 9000  // Paid for CALL when the value transfer is non-zero.
@@ -100,7 +101,6 @@ const (
 	LogTopicGas           uint64 = 375   // Multiplied by the * of the LOG*, per LOG transaction. e.g. LOG0 incurs 0 * c_txLogTopicGas, LOG4 incurs 4 * c_txLogTopicGas.
 	CreateGas             uint64 = 32000 // Once per CREATE operation & contract-creation transaction.
 	Create2Gas            uint64 = 32000 // Once per CREATE2 operation
-	CreateNGasEip4762     uint64 = 1000  // Once per CREATEn operations post-verkle
 	SelfdestructRefundGas uint64 = 24000 // Refunded following a selfdestruct operation.
 	MemoryGas             uint64 = 3     // Times the address of the (highest referenced byte in memory + 1). NOTE: referencing happens on read, write and in instructions such as RETURN and CALL.
 
@@ -112,7 +112,6 @@ const (
 	TxAccessListAddressGas    uint64 = 2400  // Per address specified in EIP 2930 access list
 	TxAccessListStorageKeyGas uint64 = 1900  // Per storage key specified in EIP 2930 access list
 	TxAuthTupleGas            uint64 = 12500 // Per auth tuple code specified in EIP-7702
-	SetSelfDelegateGas        uint64 = 9500  // SETSELFDELEGATE cost specified in EIP-7851
 
 	// ExecutionPerAuthBaseCost is the state-independent per-authorization floor,
 	// defined in EIP-8037 as the sum of:
@@ -155,6 +154,7 @@ const (
 	ExtcodeHashGasConstantinople uint64 = 400  // Cost of EXTCODEHASH (introduced in Constantinople)
 	ExtcodeHashGasEIP1884        uint64 = 700  // Cost of EXTCODEHASH after EIP 1884 (part in Istanbul)
 	SelfdestructGasEIP150        uint64 = 5000 // Cost of SELFDESTRUCT post EIP 150 (Tangerine)
+	SetSelfDelegateGas           uint64 = 9500 // Cost of SETSELFDELEGATE (EIP-7851)
 
 	// EXP has a dynamic portion depending on the size of the exponent
 	ExpByteFrontier uint64 = 10 // was set to 10 in Frontier
@@ -265,6 +265,27 @@ var (
 	// FrameTxEntryPoint is the caller of DEFAULT and VERIFY mode frames (EIP-8141).
 	FrameTxEntryPoint = common.HexToAddress("0x00000000000000000000000000000000000000aa")
 
+	// Claim-only addresses of the EIP-8141 protocol verifiers, provisional
+	// devnet assignments per EIP-8141@d44d2fd4. Only a PROOF frame targeting
+	// one directly can invoke the verifier; every message call to it halts.
+	Secp256k1VerifierAddress   = common.HexToAddress("0x81a1")
+	P256VerifierAddress        = common.HexToAddress("0x81a2")
+	LeanSphincsVerifierAddress = common.HexToAddress("0x81a3")
+
+	// Claim-only addresses of the PoC protocol verifiers, not part of
+	// EIP-8141: ML-DSA-44 (FIPS 204) and SLH-DSA-SHA2-128s (FIPS 205).
+	MLDSA44VerifierAddress        = common.HexToAddress("0x81a4")
+	SLHDSASHA2128sVerifierAddress = common.HexToAddress("0x81a5")
+
+	// KeystoreAddress is the canonical EIP-8130 Keystore address, deployed
+	// with CREATE2 through the deterministic deployment proxy. The frame
+	// mempool tracks its storage like the sender's (PoC, not EIP-8141).
+	KeystoreAddress = common.HexToAddress("0x813012Bd8D971928475235BBac6F0488c4A100AC")
+
+	// KeystoreCodeHash is the keccak256 of the canonical EIP-8130 Keystore
+	// runtime code.
+	KeystoreCodeHash = common.HexToHash("0x9437c029a953305cb75e1f0e3fbe9fb92a4115c4b6771406e8fc9bd309113b67")
+
 	// FrameTxExpiryVerifier is the expiry verifier contract address
 	// (EIP-8141). The verifier is an ordinary contract deployed by a keyless
 	// transaction; the protocol does not install it.
@@ -273,31 +294,6 @@ var (
 	// FrameTxExpiryVerifierCode is the canonical expiry verifier runtime code
 	// (EIP-8141).
 	FrameTxExpiryVerifierCode = common.FromHex("0x60083614600a575f5ffd5b5f3560c01c4211601657005b5f5ffd")
-
-	// NonceManagerAddress is the contract whose storage holds the keyed nonce
-	// sequences of frame transaction senders (EIP-8250). It is an ordinary
-	// contract deployed by a keyless transaction; only the protocol writes
-	// its storage.
-	NonceManagerAddress = common.HexToAddress("0x8250968C12e01A19d6F667b9B2F3b3A4d0e51cB7")
-
-	// NonceManagerCode is the canonical nonce manager runtime code, which
-	// reverts on every call (EIP-8250).
-	NonceManagerCode = common.FromHex("0x60006000fd")
-
-	// RecentRootAddress is the recent root contract address (EIP-8272). It
-	// is an ordinary contract deployed by a keyless transaction.
-	RecentRootAddress = common.HexToAddress("0x8272D9679689Ea2f307140CdF9002D27dC00Ffff")
-
-	// RecentRootCode is the canonical recent root runtime code (EIP-8272).
-	RecentRootCode = common.FromHex("0x346100ba57366040146100c05736604836066100ba5780156100ba5761048081116100ba574b60005b602081013560c01c828110156100ba5780830361200011156100ba577f8f42481679c8e6fefa040974b3c905e0ce3f2e464ba93acdb074a41181617efc60005260488260203760686000207fbdc897da2177d260ff5f4be5d4b2aad43f89c3347a305b584fa5a2546d053daa60005290611fff1660c01b60405260486000205414156100ba5760480182811061002857005b60006000fd5b33600052602060006020376034600c20807f8f42481679c8e6fefa040974b3c905e0ce3f2e464ba93acdb074a41181617efc6040524b606852606052602060206088376068604020817fbdc897da2177d260ff5f4be5d4b2aad43f89c3347a305b584fa5a2546d053daa60a852611fff4b1660d05260c852604860a8205500")
-
-	// KeystoreAddress is the canonical EIP-8130 Keystore address, deployed
-	// with CREATE2 through the deterministic deployment proxy.
-	KeystoreAddress = common.HexToAddress("0x813012Bd8D971928475235BBac6F0488c4A100AC")
-
-	// KeystoreCodeHash is the keccak256 of the canonical EIP-8130 Keystore
-	// runtime code.
-	KeystoreCodeHash = common.HexToHash("0x9437c029a953305cb75e1f0e3fbe9fb92a4115c4b6771406e8fc9bd309113b67")
 
 	// EIP-4788 - Beacon block root in the EVM
 	BeaconRootsAddress = common.HexToAddress("0x000F3df6D732807Ef1319fB7B8bB8522d0Beac02")
@@ -320,6 +316,15 @@ var (
 	BuilderDepositCode    = common.FromHex("0x3373fffffffffffffffffffffffffffffffffffffffe1461011c575f54807fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff146102705760015460088111605257506058565b60089003015b601190600182026001905f5b5f821115607f57810190830284830290049160010191906064565b90939004925050503660b814609f57366102705734610270575f5260205ff35b8034106102705760383567ffffffffffffffff1680633b9aca001161027057633b9aca00029034031061027057600154600101600155600354806006026004015f358155600101602035815560010160403581556001016060358155600101608035815560010160a035905560b85f5f3760b85fa0600101600355005b60035460025480820380604011610131575060405b5f5b8181146101d7578281016006026004018160b8028154815260200181600101548152602001816002015480825260401c67ffffffffffffffff16816010018160381c81600701538160301c81600601538160281c81600501538160201c81600401538160181c81600301538160101c81600201538160081c816001015353602001816003015481526020018160040154815260200190600501549052600101610133565b91018092146101e957906002556101f4565b90505f6002555f6003555b36610242575f54600154817fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff1461023057600882820111610238575b50505f610264565b0160089003610264565b7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff5b5f555f60015560b8025ff35b5f5ffd")
 	BuilderExitAddress    = common.HexToAddress("0x000064D678505AD48F8CCB093BC65613800E8282")
 	BuilderExitCode       = common.FromHex("0x3373fffffffffffffffffffffffffffffffffffffffe1460e1575f54807fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff146101c65760015460028111605157506057565b60029003015b601190600182026001905f5b5f821115607e57810190830284830290049160010191906063565b909390049250505036603014609e57366101c657346101c6575f5260205ff35b34106101c657600154600101600155600354806003026004013381556001015f35815560010160203590553360601b5f5260305f60143760445fa0600101600355005b6003546002548082038060101160f5575060105b5f5b81811461012d5782810160030260040181604402815460601b8152601401816001015481526020019060020154905260010160f7565b910180921461013f579060025561014a565b90505f6002555f6003555b36610198575f54600154817fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff146101865760028282011161018e575b50505f6101ba565b01600290036101ba565b7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff5b5f555f6001556044025ff35b5f5ffd")
+
+	// EIP-8483 - Post-quantum material registration. The runtimes are the
+	// ones in the EIP at ethereum/EIPs 03b1c726 (sys-asm fa4dbd6), the
+	// hegota-devnet-0 pin. The provisional addresses use the EIP-7997 factory
+	// and CREATE2 salts 0x2ed53 (validator) and 0x185c2 (builder).
+	ValidatorPQRegistrationAddress = common.HexToAddress("0x0000A087e18201ADFAb5f03b33Cb571F7E158344")
+	ValidatorPQRegistrationCode    = common.FromHex("0x3373fffffffffffffffffffffffffffffffffffffffe1461040d575f54807fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff1461050d57807ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe1460b3576001546102008111607957506080565b6102009003015b601190600182026001905f5b5f82111560a75781019083028483029004916001019190608c565b909390049250505060bd565b506601c6bf526340005b366107de1460d6573661050d573461050d575f5260205ff35b341061050d5760783560e01c61050d577f2fe199f0484c92004a7143682fc0a7d76126031eb8591245f6db46fed85894975f524660205260545f60403760945f205f60e01b607252607c355f5260343560701b806012526030356024527a1a6c65616e584d53533a6e31383a6833323a77347637325431343760201b603652906052526078358060031a60181b8160021a60101b178160011a60081b17905f1a178060e01b607652607a5f208060701c713333333333333333333333333333333333338160021c81169116018060041c01710f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f167101010101010101010101010101010101010102600e1a60931861050d57828217805f52600260c01b60205280605052600160c01b6070528060a0525f60c0526401000000001760f0525f610110525f5f5b828160021c1a8060011c81169183608e01358360401661025d578260801661025157826040166102445760c8528060c353603a60a0205b60785280607353603a6050205b60285280602353603a5f205b8461011801526001018360a00135836010166102a9578260201661029d57826010166102905760c8528060c353603a60a0205b60785280607353603a6050205b60285280602353603a5f205b8461012a01526001018360b20135836004166102f557826008166102e957826004166102dc5760c8528060c353603a60a0205b60785280607353603a6050205b60285280602353603a5f205b8461013c01526001018360c4013583600116610341578260021661033557826001166103285760c8528060c353603a60a0205b60785280607353603a6050205b60285280602353603a5f205b8461014e015260010191505090604801908060481861020d5750505061053860f02091640200000000175f5260015b8160011c8060c01b8260e01b176020529160011660120292836028185291603a188260120261058c0160129137604c5f2091600101806021186103705750506030351860701c61050d57600154600101600155600354806005026004013381556001015f3581556001016020358155600101604035815560010160603560401c60401b90553360601b5f5260785f601437608c5fa0600101600355005b600354600254808203806104001161042457506104005b5f5b8181146104715782810160050260040181608c02815460601b815260140181600101548152602001816002015481526020018160030154815260200190600401549052600101610426565b9101809214610483579060025561048e565b90505f6002555f6003555b366104df575f54600154817ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe11156104cc57610200828201116104d4575b50505f610501565b016102009003610501565b7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff5b5f555f600155608c025ff35b5f5ffd")
+	BuilderPQRegistrationAddress   = common.HexToAddress("0x00001d225e8c1148b8f9C412a514727f9808ee20")
+	BuilderPQRegistrationCode      = common.FromHex("0x3373fffffffffffffffffffffffffffffffffffffffe14610403575f54807fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff146104f757807ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe1460b1576001546002811160785750607e565b60029003015b601190600182026001905f5b5f82111560a55781019083028483029004916001019190608a565b909390049250505060bb565b506601c6bf526340005b366107ba1460d457366104f757346104f7575f5260205ff35b34106104f75760543560e01c6104f7577f2fe199f0484c92004a7143682fc0a7d76126031eb8591245f6db46fed85894975f524660205260545f60403760945f205f60e01b6072526058355f5260343560701b806012526030356024527a1a6c65616e584d53533a6e31383a6833323a77347637325431343760201b603652906052526054358060031a60181b8160021a60101b178160011a60081b17905f1a178060e01b607652607a5f208060701c713333333333333333333333333333333333338160021c81169116018060041c01710f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f167101010101010101010101010101010101010102600e1a6093186104f757828217805f52600260c01b60205280605052600160c01b6070528060a0525f60c0526401000000001760f0525f610110525f5f5b828160021c1a8060011c81169183606a01358360401661025b578260801661024f57826040166102425760c8528060c353603a60a0205b60785280607353603a6050205b60285280602353603a5f205b84610118015260010183607c0135836010166102a7578260201661029b578260101661028e5760c8528060c353603a60a0205b60785280607353603a6050205b60285280602353603a5f205b8461012a015260010183608e0135836004166102f357826008166102e757826004166102da5760c8528060c353603a60a0205b60785280607353603a6050205b60285280602353603a5f205b8461013c01526001018360a001358360011661033f578260021661033357826001166103265760c8528060c353603a60a0205b60785280607353603a6050205b60285280602353603a5f205b8461014e015260010191505090604801908060481861020b5750505061053860f02091640200000000175f5260015b8160011c8060c01b8260e01b176020529160011660120292836028185291603a18826012026105680160129137604c5f20916001018060211861036e5750506030351860701c6104f757600154600101600155600354806004026004013381556001015f358155600101602035815560010160403560601c60601b90553360601b5f5260545f60143760685fa0600101600355005b600354600254808203806104001161041a57506104005b5f5b81811461045d5782810160040260040181606802815460601b815260140181600101548152602001816002015481526020019060030154905260010161041c565b910180921461046f579060025561047a565b90505f6002555f6003555b366104c9575f54600154817ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe11156104b7576002828201116104bf575b50505f6104eb565b01600290036104eb565b7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff5b5f555f6001556068025ff35b5f5ffd")
 
 	// EIP-7997 - Deterministic deployment factory (keyless CREATE2 factory)
 	DeterministicFactoryAddress = common.HexToAddress("0x4e59b44847b379578588920cA78FbF26c0B4956C")

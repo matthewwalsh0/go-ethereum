@@ -691,10 +691,7 @@ func (p *BlobPool) Init(gasTip uint64, head *types.Header, reserver txpool.Reser
 	// Initialize the state with head block, or fallback to empty one in
 	// case the head state is not available (might occur when node is not
 	// fully synced).
-	state, err := p.chain.StateAt(head)
-	if err != nil {
-		state, err = p.chain.StateAt(p.chain.Genesis().Header())
-	}
+	state, err := txpool.HeadState(p.chain.Config(), p.chain.StateAt, head)
 	if err != nil {
 		return err
 	}
@@ -983,13 +980,14 @@ func (p *BlobPool) recheck(addr common.Address, inclusions map[common.Hash]uint6
 	})
 	// If there is a gap between the chain state and the blob pool, drop
 	// all the transactions as they are non-executable. Similarly, if the
-	// entire tx range was included, drop all.
+	// entire tx range was included, or the sender can no longer send
+	// transactions, drop all.
 	var (
 		next   = p.state.GetNonce(addr)
 		gapped = txs[0].nonce > next
 		filled = txs[len(txs)-1].nonce < next
 	)
-	if gapped || filled {
+	if gapped || filled || !txpool.IsEOA(p.state, addr) {
 		var (
 			ids    []uint64
 			nonces []uint64
@@ -1002,7 +1000,7 @@ func (p *BlobPool) recheck(addr common.Address, inclusions map[common.Hash]uint6
 			p.lookup.untrack(txs[i])
 
 			// Included transactions blobs need to be moved to the limbo
-			if filled && inclusions != nil {
+			if txs[i].nonce < next && inclusions != nil {
 				p.offload(addr, txs[i].nonce, txs[i].id, inclusions)
 			}
 		}
@@ -1017,9 +1015,12 @@ func (p *BlobPool) recheck(addr common.Address, inclusions map[common.Hash]uint6
 		if gapped {
 			log.Warn("Dropping dangling blob transactions", "from", addr, "missing", next, "drop", nonces, "ids", ids)
 			dropDanglingMeter.Mark(int64(len(ids)))
-		} else {
+		} else if filled {
 			log.Trace("Dropping filled blob transactions", "from", addr, "filled", nonces, "ids", ids)
 			dropFilledMeter.Mark(int64(len(ids)))
+		} else {
+			log.Trace("Dropping blob transactions of a sender with code", "from", addr, "drop", nonces, "ids", ids)
+			dropSenderCodeMeter.Mark(int64(len(ids)))
 		}
 		for _, id := range ids {
 			if err := p.store.Delete(id); err != nil {
@@ -1253,7 +1254,22 @@ func (p *BlobPool) Reset(oldHead, newHead *types.Header) {
 	waitStart := time.Now()
 	p.lock.Lock()
 	resetwaitHist.Update(time.Since(waitStart).Nanoseconds())
-	defer p.lock.Unlock()
+
+	var (
+		adds        []*types.Transaction
+		announcable []*types.Transaction
+	)
+	defer func() {
+		p.lock.Unlock()
+
+		// Subscribers may access the pool, so notify them only after unlocking
+		if len(adds) > 0 {
+			p.insertFeed.Send(core.NewTxsEvent{Txs: adds})
+		}
+		if len(announcable) > 0 {
+			p.discoverFeed.Send(core.NewTxsEvent{Txs: announcable})
+		}
+	}()
 
 	defer func(start time.Time) {
 		resettimeHist.Update(time.Since(start).Nanoseconds())
@@ -1262,7 +1278,7 @@ func (p *BlobPool) Reset(oldHead, newHead *types.Header) {
 	// Handle reorg buffer timeouts evicting old gapped transactions
 	p.evictGapped()
 
-	statedb, err := p.chain.StateAt(newHead)
+	statedb, err := p.chain.StateAt(newHead.Root, newHead.Number, newHead.Time)
 	if err != nil {
 		log.Error("Failed to reset blobpool state", "err", err)
 		return
@@ -1273,7 +1289,6 @@ func (p *BlobPool) Reset(oldHead, newHead *types.Header) {
 	// Run the reorg between the old and new head and figure out which accounts
 	// need to be rechecked and which transactions need to be readded
 	if reinject, inclusions := p.reorg(oldHead, newHead); reinject != nil {
-		var adds []*types.Transaction
 		for addr, txs := range reinject {
 			// Blindly push all the lost transactions back into the pool
 			for _, tx := range txs {
@@ -1284,9 +1299,6 @@ func (p *BlobPool) Reset(oldHead, newHead *types.Header) {
 			// Recheck the account's pooled transactions to drop included and
 			// invalidated ones
 			p.recheck(addr, inclusions)
-		}
-		if len(adds) > 0 {
-			p.insertFeed.Send(core.NewTxsEvent{Txs: adds})
 		}
 	}
 	// Flush out any blobs from limbo that are older than the latest finality
@@ -1303,8 +1315,16 @@ func (p *BlobPool) Reset(oldHead, newHead *types.Header) {
 	}
 	p.evict.reinit(basefee, blobfee, false)
 
+	// The new head may have filled nonce gaps, promote what became executable
+	for from := range p.gapped {
+		promoted := p.promoteGapped(from)
+
+		// Buffer the promoted transactions for notification
+		adds = append(adds, promoted...)
+		announcable = append(announcable, promoted...)
+	}
+
 	// Announce transactions that became announcable due to fee changes
-	var announcable []*types.Transaction
 	for addr, txs := range p.index {
 		for i, meta := range txs {
 			if !meta.announced && (i == 0 || txs[i-1].announced) && p.isAnnouncable(meta) {
@@ -1329,10 +1349,6 @@ func (p *BlobPool) Reset(oldHead, newHead *types.Header) {
 			}
 		}
 	}
-	if len(announcable) > 0 {
-		p.discoverFeed.Send(core.NewTxsEvent{Txs: announcable})
-	}
-
 	// Update the basefee and blobfee metrics
 	basefeeGauge.Update(int64(basefee.Uint64()))
 	blobfeeGauge.Update(int64(blobfee.Uint64()))
@@ -1451,6 +1467,7 @@ func (p *BlobPool) reorg(oldHead, newHead *types.Header) (map[common.Address][]*
 			inclusions[tx.Hash()] = add.NumberU64()
 			transactors[from] = struct{}{}
 		}
+		markCodeChanges(add, transactors)
 		if add = p.chain.GetBlock(add.ParentHash(), add.NumberU64()-1); add == nil {
 			log.Error("Unrooted new chain seen by blobpool", "block", newHead.Number, "hash", newHead.Hash())
 			return nil, nil
@@ -1474,6 +1491,7 @@ func (p *BlobPool) reorg(oldHead, newHead *types.Header) (map[common.Address][]*
 			inclusions[tx.Hash()] = add.NumberU64()
 			transactors[from] = struct{}{}
 		}
+		markCodeChanges(add, transactors)
 		if add = p.chain.GetBlock(add.ParentHash(), add.NumberU64()-1); add == nil {
 			log.Error("Unrooted new chain seen by blobpool", "block", newHead.Number, "hash", newHead.Hash())
 			return nil, nil
@@ -1500,6 +1518,19 @@ func (p *BlobPool) reorg(oldHead, newHead *types.Header) (map[common.Address][]*
 		}
 	}
 	return reinject, inclusions
+}
+
+// markCodeChanges adds the accounts whose code the block changed to the ones to
+// recheck. An account that got an EIP-7851 delegation can no longer send
+// transactions.
+func markCodeChanges(block *types.Block, accounts map[common.Address]struct{}) {
+	if al := block.AccessList(); al != nil {
+		for _, account := range *al {
+			if len(account.CodeChanges) > 0 {
+				accounts[account.Address] = struct{}{}
+			}
+		}
+	}
 }
 
 // reinject blindly pushes a transaction previously included in the chain - and
@@ -1540,6 +1571,7 @@ func (p *BlobPool) reinject(addr common.Address, txhash common.Hash) error {
 		return err
 	}
 	meta := newBlobTxMeta(id, p.store.Size(id), ptx)
+
 	if _, ok := p.index[addr]; !ok {
 		if err := p.reserver.Hold(addr); err != nil {
 			log.Warn("Failed to reserve account for blob pool", "tx", ptx.Tx.Hash(), "from", addr, "err", err)
@@ -2075,8 +2107,8 @@ func (p *BlobPool) Add(txs []*types.Transaction, sync bool) []error {
 	return errs
 }
 
-// add inserts a new blob transaction into the pool if it passes validation (both
-// consensus validity and pool restrictions).
+// AddPooledTx inserts a new blob transaction into the pool if it passes
+// validation (both consensus validity and pool restrictions).
 func (p *BlobPool) AddPooledTx(ptx *BlobTxForPool) (err error) {
 	// The blob pool blocks on adding a transaction. This is because blob txs are
 	// only even pulled from the network, so this method will act as the overload
@@ -2084,19 +2116,28 @@ func (p *BlobPool) AddPooledTx(ptx *BlobTxForPool) (err error) {
 	waitStart := time.Now()
 	p.lock.Lock()
 	addwaitHist.Update(time.Since(waitStart).Nanoseconds())
-	defer p.lock.Unlock()
+
+	var announcable []*types.Transaction
+	defer func() {
+		// Subscribers may access the pool, so notify them only after unlocking.
+		p.lock.Unlock()
+		if len(announcable) > 0 {
+			p.discoverFeed.Send(core.NewTxsEvent{Txs: announcable})
+			p.insertFeed.Send(core.NewTxsEvent{Txs: announcable})
+		}
+	}()
 
 	defer func(start time.Time) {
 		addtimeHist.Update(time.Since(start).Nanoseconds())
 	}(time.Now())
 
-	return p.addLocked(ptx, true)
+	announcable, err = p.addLocked(ptx, true)
+	return err
 }
 
 // addLocked inserts a new blob transaction into the pool if it passes validation (both
-// consensus validity and pool restrictions). It must be called with the pool lock held.
-// Only for internal use.
-func (p *BlobPool) addLocked(ptx *BlobTxForPool, checkGapped bool) (err error) {
+// consensus validity and pool restrictions).
+func (p *BlobPool) addLocked(ptx *BlobTxForPool, checkGapped bool) (announcable []*types.Transaction, err error) {
 	tx := ptx.Tx
 
 	// Ensure the transaction is valid from all perspectives
@@ -2119,7 +2160,7 @@ func (p *BlobPool) addLocked(ptx *BlobTxForPool, checkGapped bool) (err error) {
 				p.gappedSource[tx.Hash()] = from
 				gappedGauge.Update(int64(len(p.gappedSource)))
 				log.Trace("added tx to gapped blob queue", "allowance", allowance, "hash", tx.Hash(), "from", from, "nonce", tx.Nonce(), "qlen", len(p.gapped[from]))
-				return nil
+				return nil, nil
 			} else {
 				// if maxGapped is reached, it is better to give time to gapped
 				// transactions by keeping the old and dropping this one.
@@ -2137,7 +2178,7 @@ func (p *BlobPool) addLocked(ptx *BlobTxForPool, checkGapped bool) (err error) {
 		default:
 			addInvalidMeter.Mark(1)
 		}
-		return err
+		return nil, err
 	}
 	// If the address is not yet known, request exclusivity to track the account
 	// only by this subpool until all transactions are evicted
@@ -2145,7 +2186,7 @@ func (p *BlobPool) addLocked(ptx *BlobTxForPool, checkGapped bool) (err error) {
 	if _, ok := p.index[from]; !ok {
 		if err := p.reserver.Hold(from); err != nil {
 			addNonExclusiveMeter.Mark(1)
-			return err
+			return nil, err
 		}
 		defer func() {
 			// If the transaction is rejected by some post-validation check, remove
@@ -2164,11 +2205,11 @@ func (p *BlobPool) addLocked(ptx *BlobTxForPool, checkGapped bool) (err error) {
 	blob, err := rlp.EncodeToBytes(ptx)
 	if err != nil {
 		log.Error("Failed to encode transaction for storage", "hash", tx.Hash(), "err", err)
-		return err
+		return nil, err
 	}
 	id, err := p.store.Put(blob)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	meta := newBlobTxMeta(id, p.store.Size(id), ptx)
 
@@ -2240,6 +2281,7 @@ func (p *BlobPool) addLocked(ptx *BlobTxForPool, checkGapped bool) (err error) {
 	}
 	isBlocked := p.blockedAccount[from] > 0
 	p.updateBlocked(from)
+
 	// Update the eviction heap with the new information:
 	//   - If the transaction is from a new account, add it to the heap
 	//   - If the account had a singleton tx replaced, update the heap (new price caps)
@@ -2273,14 +2315,22 @@ func (p *BlobPool) addLocked(ptx *BlobTxForPool, checkGapped bool) (err error) {
 	// includable and the previous one was already announced.
 	if p.isAnnouncable(meta) && (meta.nonce == next || (len(txs) > 1 && txs[offset-1].announced)) {
 		meta.announced = true
-		p.discoverFeed.Send(core.NewTxsEvent{Txs: []*types.Transaction{tx.WithoutBlobTxSidecar()}})
-		p.insertFeed.Send(core.NewTxsEvent{Txs: []*types.Transaction{tx.WithoutBlobTxSidecar()}})
+		announcable = append(announcable, tx.WithoutBlobTxSidecar())
 	} else {
 		log.Trace("Blob transaction not announcable yet", "hash", tx.Hash(), "nonce", tx.Nonce())
 	}
 
-	//check the gapped queue for this account and try to promote
-	if gtxs, ok := p.gapped[from]; checkGapped && ok && len(gtxs) > 0 {
+	// check the gapped queue for this account and try to promote
+	if checkGapped {
+		announcable = append(announcable, p.promoteGapped(from)...)
+	}
+	return announcable, nil
+}
+
+// promoteGapped moves gapped transactions of an account into the pool once their
+// nonce gap is filled.
+func (p *BlobPool) promoteGapped(from common.Address) (announcable []*types.Transaction) {
+	if gtxs, ok := p.gapped[from]; ok && len(gtxs) > 0 {
 		// We have to add in nonce order, but we want to stable sort to cater for situations
 		// where transactions are replaced, keeping the original receive order for same nonce
 		sort.SliceStable(gtxs, func(i, j int) bool {
@@ -2310,10 +2360,13 @@ func (p *BlobPool) addLocked(ptx *BlobTxForPool, checkGapped bool) (err error) {
 			}
 
 			if ptx.Tx.Nonce() <= firstgap {
-				// If we hit the pending range, including the first gap, add it and continue to try to add more.
-				// We do not recurse here, but continue to loop instead.
+				// If we hit the pending range, including the first gap, add it and
+				// continue to try to add more. We do not recurse here, but continue
+				// to loop instead.
+				//
 				// We are under lock, so we can add the transaction directly.
-				if err := p.addLocked(ptx, false); err == nil {
+				if promoted, err := p.addLocked(ptx, false); err == nil {
+					announcable = append(announcable, promoted...)
 					gappedPromotedMeter.Mark(1)
 					log.Trace("Gapped blob transaction added to pool", "hash", ptx.Tx.Hash(), "from", from, "nonce", ptx.Tx.Nonce(), "qlen", len(p.gapped[from]))
 				} else {
@@ -2328,7 +2381,7 @@ func (p *BlobPool) addLocked(ptx *BlobTxForPool, checkGapped bool) (err error) {
 		}
 		gappedGauge.Update(int64(len(p.gappedSource)))
 	}
-	return nil
+	return announcable
 }
 
 // drop removes the worst transaction from the pool. It is primarily used when a
@@ -2587,9 +2640,11 @@ func (p *BlobPool) evictGapped() {
 	cutoff := time.Now().Add(-gappedLifetime)
 	for from, txs := range p.gapped {
 		nonce := p.state.GetNonce(from)
+
 		// Reuse the original slice to avoid extra allocations.
-		// This is safe because we only keep references to the original gappedTx objects,
-		// and we overwrite the slice for this account after filtering.
+		// This is safe because we only keep references to the
+		// original gappedTx objects, and we overwrite the slice
+		// for this account after filtering.
 		keep := txs[:0]
 		for i, gtx := range txs {
 			if gtx.Tx.Time().Before(cutoff) || gtx.Tx.Nonce() < nonce {
@@ -2605,6 +2660,8 @@ func (p *BlobPool) evictGapped() {
 			gappedEvictedMeter.Mark(int64(evicted))
 			log.Trace("Evicting old gapped blob transactions", "count", evicted, "from", from)
 		}
+		clear(txs[len(keep):])
+
 		if len(keep) == 0 {
 			delete(p.gapped, from)
 		} else {

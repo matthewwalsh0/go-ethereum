@@ -96,28 +96,6 @@ var (
 	gasFrameDataCopy  = memoryCopierGas(2)
 )
 
-func gasTxDiff(evm *EVM, contract *Contract, stack *Stack, mem *Memory, memorySize uint64) (GasCosts, error) {
-	cost := params.WarmAccountAccessAmsterdam
-	param := stack.back(0)
-	if param.IsUint64() {
-		address := common.Address(stack.back(1).Bytes20())
-		switch param.Uint64() {
-		case 0, 1:
-			key := common.Hash(stack.back(2).Bytes32())
-			if _, warm := evm.StateDB.SlotInAccessList(address, key); !warm {
-				evm.StateDB.AddSlotToAccessListOnly(address, key)
-				cost = params.ColdStorageAccessAmsterdam
-			}
-		case 2, 3, 4, 5:
-			if !evm.StateDB.AddressInAccessList(address) {
-				evm.StateDB.AddAddressToAccessList(address)
-				cost = params.ColdAccountAccessAmsterdam
-			}
-		}
-	}
-	return GasCosts{ExecutionGas: cost}, nil
-}
-
 func gasSStore(evm *EVM, contract *Contract, stack *Stack, mem *Memory, memorySize uint64) (GasCosts, error) {
 	if evm.readOnly {
 		return GasCosts{}, ErrWriteProtection
@@ -456,7 +434,7 @@ func gasCallIntrinsic(evm *EVM, contract *Contract, stack *Stack, mem *Memory, m
 		return 0, err
 	}
 	var transferGas uint64
-	if transfersValue && !evm.chainRules.IsEIP4762 {
+	if transfersValue {
 		transferGas = params.CallValueTransferGas
 	}
 	var overflow bool
@@ -492,7 +470,7 @@ func gasCallCodeIntrinsic(evm *EVM, contract *Contract, stack *Stack, mem *Memor
 		gas      uint64
 		overflow bool
 	)
-	if stack.back(2).Sign() != 0 && !evm.chainRules.IsEIP4762 {
+	if stack.back(2).Sign() != 0 {
 		gas += params.CallValueTransferGas
 	}
 	if gas, overflow = math.SafeAdd(gas, memoryGas); overflow {
@@ -514,7 +492,7 @@ func gasCallCodeIntrinsic8038(evm *EVM, contract *Contract, stack *Stack, mem *M
 		gas      uint64
 		overflow bool
 	)
-	if stack.back(2).Sign() != 0 && !evm.chainRules.IsEIP4762 {
+	if stack.back(2).Sign() != 0 {
 		gas += params.CallValueTransferAmsterdam
 	}
 	if gas, overflow = math.SafeAdd(gas, memoryGas); overflow {
@@ -634,7 +612,7 @@ func executionGasCall8038(evm *EVM, contract *Contract, stack *Stack, mem *Memor
 		return 0, err
 	}
 	var transferGas uint64
-	if transfersValue && !evm.chainRules.IsEIP4762 {
+	if transfersValue {
 		transferGas = params.CallValueTransferAmsterdam
 	}
 	var overflow bool
@@ -699,7 +677,7 @@ func gasSelfdestruct8037And8038(evm *EVM, contract *Contract, stack *Stack, mem 
 }
 
 // gasSStore8037And8038 implements the SSTORE gas charging under EIP-8037 and
-// EIP-8038.
+// EIP-8038. State-gas refills are returned for the interpreter to apply.
 func gasSStore8037And8038(evm *EVM, contract *Contract, stack *Stack, mem *Memory, memorySize uint64) (GasCosts, error) {
 	if evm.readOnly {
 		return GasCosts{}, ErrWriteProtection
@@ -760,26 +738,18 @@ func gasSStore8037And8038(evm *EVM, contract *Contract, stack *Stack, mem *Memor
 			evm.StateDB.AddRefund(params.StorageClearRefundAmsterdam)
 		}
 	}
+	var stateRefill uint64
 	if original == value { // reset to original value (2.2.2)
 		if original == (common.Hash{}) { // reset to original inexistent slot (2.2.2.1)
-			// Refill the earlier creation charge: to the meter's reservoir,
-			// or, within a frame transaction, to the frame that owns the
-			// outstanding charge.
+			stateRefill = stateSet
+			// Within a frame transaction the refill belongs to the frame that
+			// paid the creation charge: only the executing frame's own share
+			// refills its budget.
 			if fc := evm.TxContext.FrameContext; fc != nil {
-				key := FrameChargeKey{Address: contract.Address(), Slot: slot}
-				owner, ok := fc.ChargeOwners[key]
-				if !ok {
-					// Unreachable: every frame-transaction creation charge
-					// records its owner. Default to the executing frame.
-					owner = fc.CurrentFrame
-				}
-				delete(fc.ChargeOwners, key)
-				fc.CreditStateRefund(&contract.Gas, owner, stateSet)
-			} else {
-				contract.Gas.RefundState(stateSet)
+				stateRefill = fc.CreditStateRefund(FrameChargeKey{Address: contract.Address(), Slot: slot}, stateSet)
 			}
 		}
 		evm.StateDB.AddRefund(params.StorageWriteAmsterdam)
 	}
-	return GasCosts{ExecutionGas: access}, nil // dirty update (2.2)
+	return GasCosts{ExecutionGas: access, StateGasRefill: stateRefill}, nil // dirty update (2.2)
 }

@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
-# EXPERIMENTAL. The local devnet for the MetaMask post-quantum accounts proof of concept: geth bogota-devnet-1 with the
-# PQ contracts of the delegation framework already deployed, and the Frame Scan explorer.
+# EXPERIMENTAL. The local devnet for the MetaMask post-quantum accounts proof of concept: geth hegota-devnet-0 with the
+# PQ protocol verifiers, the PQ contracts of the delegation framework already deployed, and the Frame Scan explorer.
 #
 # Build from the root of this repository:
 #   docker build -f pq-devnet/Dockerfile -t pq-devnet .

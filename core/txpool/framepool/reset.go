@@ -89,7 +89,7 @@ func (p *FramePool) Reset(_, newHead *types.Header) {
 
 	// This pristine handle becomes the pool's read state only after all of its
 	// disposable simulation copies have been consumed. Never copy p.state.
-	statedb, err := p.chain.StateAt(newHead)
+	statedb, err := p.chain.StateAt(newHead.Root, newHead.Number, newHead.Time)
 	if err != nil {
 		log.Error("Failed to reset framepool state", "err", err)
 		p.lock.Lock()
@@ -102,9 +102,6 @@ func (p *FramePool) Reset(_, newHead *types.Header) {
 	results := make([]*simResult, len(snapshot))
 	for i, entry := range snapshot {
 		if entry.expiryDeadline != nil && *entry.expiryDeadline < newHead.Time {
-			continue
-		}
-		if !entry.prefix.validRootAge(newHead) {
 			continue
 		}
 		if p.validatePolicy(entry.tx, newHead) != nil {
@@ -206,10 +203,12 @@ func (p *FramePool) Reset(_, newHead *types.Header) {
 	}
 }
 
-// recoverable selects the oldest displaced transaction per sender whose selected
-// nonce sequences all match the new head. Keyed transactions may share a sender
-// without consuming its legacy nonce, so senders are deduplicated explicitly.
-// Neither stale identities nor repeats spend the GlobalSlots attempt bound,
+// recoverable selects the displaced transactions worth recovering: per sender,
+// only the oldest one at the sender's new-head nonce, since the pool holds a
+// single transaction per sender. A sender's nonce need not advance with each
+// inclusion (EIP-6780: an account created and destroyed in one transaction
+// stays at nonce 0), so senders are deduplicated explicitly. Neither later
+// nonces nor such repeats spend the bound of at most GlobalSlots attempts,
 // which limits how long recovery holds the generation against admissions.
 func (p *FramePool) recoverable(displaced []*types.Transaction, statedb *state.StateDB) []*types.Transaction {
 	var selected []*types.Transaction
@@ -220,7 +219,7 @@ func (p *FramePool) recoverable(displaced []*types.Transaction, statedb *state.S
 			break
 		}
 		sender := *tx.FrameSender()
-		if _, ok := seen[sender]; ok || checkNonces(statedb, tx) != nil {
+		if _, ok := seen[sender]; ok || tx.Nonce() != statedb.GetNonce(sender) {
 			continue
 		}
 		seen[sender] = struct{}{}

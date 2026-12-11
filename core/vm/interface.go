@@ -18,7 +18,6 @@ package vm
 
 import (
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/stateless"
 	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -54,13 +53,17 @@ type StateDB interface {
 	GetState(common.Address, common.Hash) common.Hash
 	SetState(common.Address, common.Hash, common.Hash) common.Hash
 
-	GetTransactionAccount(common.Address) state.TransactionAccount
-	GetTransactionState(common.Address, common.Hash) common.Hash
-	GetTransactionDiff() *state.TransactionDiff
-
 	GetTransientState(addr common.Address, key common.Hash) common.Hash
 	SetTransientState(addr common.Address, key, value common.Hash)
 	ClearTransientStorage()
+
+	// SetPendingDelegation records an EIP-7851 delegation of addr to target,
+	// written once the top-level frame ends.
+	SetPendingDelegation(addr, target common.Address)
+
+	// ApplyPendingDelegations writes the pending EIP-7851 delegations as code
+	// and clears them.
+	ApplyPendingDelegations()
 
 	SelfDestruct(common.Address)
 	HasSelfDestructed(common.Address) bool
@@ -90,7 +93,6 @@ type StateDB interface {
 	// AddSlotToAccessList adds the given (address,slot) to the access list. This operation is safe to perform
 	// even if the feature/fork is not active yet
 	AddSlotToAccessList(addr common.Address, slot common.Hash)
-	AddSlotToAccessListOnly(addr common.Address, slot common.Hash)
 
 	Prepare(rules params.Rules, sender, coinbase common.Address, dest *common.Address, precompiles []common.Address, txAccesses types.AccessList)
 
@@ -102,8 +104,6 @@ type StateDB interface {
 	AddPreimage(common.Hash, []byte)
 
 	Witness() *stateless.Witness
-
-	AccessEvents() *state.AccessEvents
 
 	// Finalise must be invoked at the end of a transaction
 	Finalise(rules params.Rules) *bal.ConstructionBlockAccessList

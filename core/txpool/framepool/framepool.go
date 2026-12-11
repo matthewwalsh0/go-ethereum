@@ -54,7 +54,7 @@ type BlockChain interface {
 	Config() *params.ChainConfig
 	CurrentBlock() *types.Header
 	GetBlock(hash common.Hash, number uint64) *types.Block
-	StateAt(header *types.Header) (*state.StateDB, error)
+	StateAt(root common.Hash, number *big.Int, time uint64) (*state.StateDB, error)
 }
 
 // frameTx holds immutable admission inputs and the latest prefix simulation.
@@ -170,7 +170,7 @@ func (p *FramePool) Init(gasTip uint64, head *types.Header, reserver txpool.Rese
 	if head == nil {
 		head = p.chain.CurrentBlock()
 	}
-	statedb, err := p.chain.StateAt(head)
+	statedb, err := txpool.HeadState(p.chain.Config(), p.chain.StateAt, head)
 	if err != nil {
 		return err
 	}
@@ -392,13 +392,12 @@ func (p *FramePool) SubscribeTransactions(ch chan<- core.NewTxsEvent, reorgs boo
 	return tracked
 }
 
-// Nonce returns the pending legacy account nonce. A keyed pending transaction
-// does not consume that nonce, so RPC callers still see the head-state value.
-// StateDB reads may populate its cache, so take a write lock.
+// Nonce returns the next nonce after the sender's pending transaction, or the
+// sender's head-state nonce. StateDB reads may populate its cache, so take a write lock.
 func (p *FramePool) Nonce(addr common.Address) uint64 {
 	p.lock.Lock()
 	defer p.lock.Unlock()
-	if entry := p.txs[addr]; entry != nil && types.HasLegacyNonceKeys(entry.tx.FrameNonceKeys()) {
+	if entry := p.txs[addr]; entry != nil {
 		return entry.tx.Nonce() + 1
 	}
 	return p.state.GetNonce(addr)
@@ -505,15 +504,23 @@ func (p *FramePool) indexDependencies(entry *frameTx) {
 		}
 		p.byAccount[addr][hash] = fields
 	}
-	for location := range entry.dependencies.slots {
-		addr, slot := location.address, location.slot
-		if p.bySlot[addr] == nil {
-			p.bySlot[addr] = make(map[common.Hash]map[common.Hash]struct{})
+	for slot := range entry.dependencies.slots {
+		if p.bySlot[entry.sender] == nil {
+			p.bySlot[entry.sender] = make(map[common.Hash]map[common.Hash]struct{})
 		}
-		if p.bySlot[addr][slot] == nil {
-			p.bySlot[addr][slot] = make(map[common.Hash]struct{})
+		if p.bySlot[entry.sender][slot] == nil {
+			p.bySlot[entry.sender][slot] = make(map[common.Hash]struct{})
 		}
-		p.bySlot[addr][slot][hash] = struct{}{}
+		p.bySlot[entry.sender][slot][hash] = struct{}{}
+	}
+	for slot := range entry.dependencies.keystoreSlots {
+		if p.bySlot[params.KeystoreAddress] == nil {
+			p.bySlot[params.KeystoreAddress] = make(map[common.Hash]map[common.Hash]struct{})
+		}
+		if p.bySlot[params.KeystoreAddress][slot] == nil {
+			p.bySlot[params.KeystoreAddress][slot] = make(map[common.Hash]struct{})
+		}
+		p.bySlot[params.KeystoreAddress][slot][hash] = struct{}{}
 	}
 }
 
@@ -525,15 +532,23 @@ func (p *FramePool) unindexDependencies(entry *frameTx) {
 			delete(p.byAccount, addr)
 		}
 	}
-	for location := range entry.dependencies.slots {
-		addr, slot := location.address, location.slot
-		delete(p.bySlot[addr][slot], hash)
-		if len(p.bySlot[addr][slot]) == 0 {
-			delete(p.bySlot[addr], slot)
+	for slot := range entry.dependencies.slots {
+		delete(p.bySlot[entry.sender][slot], hash)
+		if len(p.bySlot[entry.sender][slot]) == 0 {
+			delete(p.bySlot[entry.sender], slot)
 		}
-		if len(p.bySlot[addr]) == 0 {
-			delete(p.bySlot, addr)
+	}
+	if len(p.bySlot[entry.sender]) == 0 {
+		delete(p.bySlot, entry.sender)
+	}
+	for slot := range entry.dependencies.keystoreSlots {
+		delete(p.bySlot[params.KeystoreAddress][slot], hash)
+		if len(p.bySlot[params.KeystoreAddress][slot]) == 0 {
+			delete(p.bySlot[params.KeystoreAddress], slot)
 		}
+	}
+	if len(p.bySlot[params.KeystoreAddress]) == 0 {
+		delete(p.bySlot, params.KeystoreAddress)
 	}
 }
 

@@ -29,7 +29,6 @@ import (
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/holiman/uint256"
-	"github.com/kylelemons/godebug/diff"
 )
 
 var (
@@ -345,9 +344,8 @@ func TestDeriveFields(t *testing.T) {
 	if err != nil {
 		t.Fatal("error marshaling derived receipts:", err)
 	}
-	d := diff.Diff(string(r1), string(r2))
-	if d != "" {
-		t.Fatal("receipts differ:", d)
+	if !bytes.Equal(r2, r1) {
+		t.Fatalf("receipts differ:\nhave: %s\nwant: %s", r2, r1)
 	}
 }
 
@@ -755,9 +753,8 @@ func TestFrameReceiptUnmarshalJSON(t *testing.T) {
 func TestFrameTxUnmarshalRPCNames(t *testing.T) {
 	target := common.Address{0xbb}
 	tx := NewTx(&FrameTx{
-		ChainID:   uint256.NewInt(1),
-		NonceKeys: []uint256.Int{{}},
-		Sender:    common.Address{0xaa},
+		ChainID: uint256.NewInt(1),
+		Sender:  common.Address{0xaa},
 		Frames: []Frame{{
 			Mode:      ModeSender,
 			Target:    &target,
@@ -765,20 +762,18 @@ func TestFrameTxUnmarshalRPCNames(t *testing.T) {
 			Value:     uint256.NewInt(0),
 			Data:      []byte{0x1},
 		}},
-		Signatures: SignatureList{},
 		Fees: Fees{
+			MaxFee:               uint256.NewInt(100),
 			MaxPriorityFeePerGas: uint256.NewInt(2),
-			MaxFeePerGas:         uint256.NewInt(100),
-			MaxFeePerBlobGas:     uint256.NewInt(0),
 		},
 	})
 	own, err := json.Marshal(tx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	rpc := `{"type":"0x6","chainId":"0x1","nonce":"0x0","nonceKeys":["0x0"],"from":"0xaa00000000000000000000000000000000000000",` +
+	rpc := `{"type":"0x6","chainId":"0x1","nonce":"0x0","from":"0xaa00000000000000000000000000000000000000",` +
 		`"frames":[{"mode":"0x2","flags":"0x0","target":"0xbb00000000000000000000000000000000000000","executionGas":"0x7530","stateGas":"0x64","value":"0x0","data":"0x01"}],` +
-		`"signatures":[],"maxPriorityFeePerGas":"0x2","maxFeePerGas":"0x64","maxFeePerBlobGas":"0x0","blobVersionedHashes":[]}`
+		`"nonceKeys":[],"maxPriorityFeePerGas":"0x2","maxFee":"0x64","blobVersionedHashes":[]}`
 	for _, input := range []string{string(own), rpc} {
 		var have Transaction
 		if err := json.Unmarshal([]byte(input), &have); err != nil {

@@ -17,6 +17,7 @@
 package runtime
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"math/big"
@@ -884,7 +885,7 @@ func BenchmarkTracerStepVsCallFrame(b *testing.B) {
 // delegation designator incurs the correct amount of gas based on the tracer.
 func TestDelegatedAccountAccessCost(t *testing.T) {
 	statedb, _ := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
-	statedb.SetCode(common.HexToAddress("0xff"), types.AddressToDelegation(common.HexToAddress("0xaa")), tracing.CodeChangeUnspecified)
+	statedb.SetCode(common.HexToAddress("0xff"), types.AddressToEIP7702Delegation(common.HexToAddress("0xaa")), tracing.CodeChangeUnspecified)
 	statedb.SetCode(common.HexToAddress("0xaa"), program.New().Return(0, 0).Bytes(), tracing.CodeChangeUnspecified)
 
 	for i, tc := range []struct {
@@ -1018,4 +1019,97 @@ func BenchmarkShortDeepStacks(b *testing.B) {
 		byte(vm.CALL),
 	}...)
 	benchmarkNonModifyingCode(10_000_000, code, "deep-short-stacks-10M", "", b)
+}
+
+// TestTracedCreateAccessList checks that tracing a CREATE or CREATE2, which
+// looks the destination up for the opcode hook before the opcode runs, leaves
+// the block access list exactly as an untraced run does.
+func TestTracedCreateAccessList(t *testing.T) {
+	config := *params.MergedTestChainConfig
+	config.AmsterdamTime = new(uint64)
+
+	var (
+		addr  = common.HexToAddress("0xc0de")
+		rules = config.Rules(big.NewInt(1), true, 0)
+	)
+	for _, tc := range []struct {
+		name string
+		code []byte
+		gas  uint64
+	}{
+		{
+			// A fresh destination is read and charged.
+			name: "create",
+			code: []byte{byte(vm.PUSH1), 0, byte(vm.PUSH1), 0, byte(vm.PUSH1), 0, byte(vm.CREATE), byte(vm.STOP)},
+			gas:  1_000_000,
+		},
+		{
+			// The initcode extends past the memory the hook sees.
+			name: "create2 past memory",
+			code: []byte{byte(vm.PUSH1), 1, byte(vm.PUSH1), 0x40, byte(vm.PUSH1), 0x20, byte(vm.PUSH1), 0, byte(vm.CREATE2), byte(vm.STOP)},
+			gas:  1_000_000,
+		},
+		{
+			// The balance precheck fails, so the destination must not be read.
+			name: "precheck failure",
+			code: []byte{byte(vm.PUSH1), 0, byte(vm.PUSH1), 0, byte(vm.PUSH1), 1, byte(vm.CREATE), byte(vm.STOP)},
+			gas:  1_000_000,
+		},
+		{
+			// The dynamic gas is unaffordable, so the destination must not be read.
+			name: "oog before destination access",
+			code: []byte{byte(vm.PUSH2), 0x80, 0x00, byte(vm.PUSH1), 0, byte(vm.PUSH1), 0, byte(vm.CREATE), byte(vm.STOP)},
+			gas:  params.CreateAccessAmsterdam + 100,
+		},
+	} {
+		var hashes [2]common.Hash
+		for i, traced := range []bool{false, true} {
+			st, _ := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+			st.SetCode(addr, tc.code, tracing.CodeChangeUnspecified)
+			cfg := &Config{ChainConfig: &config, State: st, GasLimit: tc.gas}
+			if traced {
+				cfg.EVMConfig.Tracer = logger.NewStructLogger(nil).Hooks()
+			}
+			Call(addr, nil, cfg)
+			hashes[i] = st.Finalise(rules).ToEncodingObj().Hash()
+		}
+		if hashes[0] != hashes[1] {
+			t.Errorf("%s: block access list differs when traced: untraced %x, traced %x", tc.name, hashes[0], hashes[1])
+		}
+	}
+}
+
+// TestSetSelfDelegate checks that Execute, Create and Call write the delegation
+// recorded by SETSELFDELEGATE once their frame ends (EIP-7851).
+func TestSetSelfDelegate(t *testing.T) {
+	config := *params.MergedTestChainConfig
+	config.AmsterdamTime = new(uint64)
+	config.BogotaTime = new(uint64)
+
+	var (
+		x           = common.HexToAddress("0xc0de")
+		set         = common.HexToAddress("0xa1")
+		account     = common.HexToAddress("0x1001")
+		input       = common.LeftPadBytes(x.Bytes(), 32)
+		callAccount = program.New().Mstore(input, 0).Call(nil, account, 0, 0, 32, 0, 0).Bytes()
+	)
+	for _, tc := range []struct {
+		name string
+		run  func(cfg *Config) error
+	}{
+		{"execute", func(cfg *Config) error { _, _, err := Execute(callAccount, nil, cfg); return err }},
+		{"create", func(cfg *Config) error { _, _, _, err := Create(callAccount, cfg); return err }},
+		{"call", func(cfg *Config) error { _, _, err := Call(account, input, cfg); return err }},
+	} {
+		st, _ := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+		st.SetCode(x, []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified)
+		st.SetCode(set, program.New().Push(0).Op(vm.CALLDATALOAD, vm.SETSELFDELEGATE).Bytes(), tracing.CodeChangeUnspecified)
+		st.SetCode(account, types.AddressToEIP7702Delegation(set), tracing.CodeChangeUnspecified)
+		if err := tc.run(&Config{ChainConfig: &config, State: st}); err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if code, want := st.GetCode(account), types.AddressToEIP7851Delegation(x); !bytes.Equal(code, want) {
+			t.Errorf("%s: code %x, want %x", tc.name, code, want)
+		}
+	}
 }

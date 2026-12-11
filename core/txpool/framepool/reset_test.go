@@ -47,9 +47,6 @@ func (c *testBlockChain) extend(parent *types.Header, timestamp uint64, txs []*t
 	next.Number.Add(next.Number, common.Big1)
 	next.Root = common.BigToHash(new(big.Int).SetUint64(uint64(len(c.states) + 1)))
 	next.Time = timestamp
-	if next.SlotNumber != nil {
-		*next.SlotNumber++
-	}
 	statedb := c.states[parent.Root].Copy()
 	if change != nil {
 		change(statedb)
@@ -376,11 +373,8 @@ func TestResetReorgPublicReinjection(t *testing.T) {
 	good := signedPoolTx(t, 1, 0, 0, 20, 2, nil, nil)
 	private := signedPoolTx(t, 2, 0, 0, 20, 2, nil, nil)
 	included := signedPoolTx(t, 3, 0, 0, 20, 2, nil, nil)
-	forged := signedPoolTx(t, 4, 0, 0, 20, 2, nil, nil)
-	inner := poolTxData(forged)
-	inner.Signatures[0].Signature = make([]byte, 65)
-	forged = types.NewTx(inner)
-	overbudget := signedPoolTx(t, 5, 0, 0, 20, 2, nil, func(tx *types.FrameTx) { tx.Frames[0].GasLimits.Execution = MaxVerifyGas + 1 })
+	forged := forgeProof(signedPoolTx(t, 4, 0, 0, 20, 2, nil, nil))
+	overbudget := signedPoolTx(t, 5, 0, 0, 20, 2, nil, func(tx *types.FrameTx) { tx.Frames[1].GasLimits.Execution = MaxVerifyGas + 1 })
 	// Neither a replaced transaction nor a cleared transaction is recoverable
 	// without a displaced block containing it.
 	replaced := signedPoolTx(t, 6, 0, 0, 20, 2, nil, nil)
@@ -579,13 +573,13 @@ func TestAddDuringSelectiveReset(t *testing.T) {
 	enteredReset, releaseReset := make(chan struct{}), make(chan struct{})
 	enteredAdd, releaseAdd := make(chan struct{}), make(chan struct{})
 	var resetOnce, addOnce sync.Once
-	chain.setHook(func(head *types.Header) {
-		if head == next {
+	chain.setHook(func(root common.Hash) {
+		if root == next.Root {
 			resetOnce.Do(func() {
 				close(enteredReset)
 				<-releaseReset
 			})
-		} else if head == old {
+		} else if root == old.Root {
 			addOnce.Do(func() {
 				close(enteredAdd)
 				<-releaseAdd

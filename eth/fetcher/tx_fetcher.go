@@ -393,6 +393,7 @@ type deliveryMetrics struct {
 	knownMeter       *metrics.Meter
 	underpricedMeter *metrics.Meter
 	otherRejectMeter *metrics.Meter
+	noCapacityMeter  *metrics.Meter
 }
 
 // Enqueue imports a batch of received transaction into the transaction pool
@@ -407,6 +408,7 @@ func (f *TxFetcher) Enqueue(peer string, version uint, txs []*types.Transaction,
 		knownMeter:       txReplyKnownMeter,
 		underpricedMeter: txReplyUnderpricedMeter,
 		otherRejectMeter: txReplyOtherRejectMeter,
+		noCapacityMeter:  txReplyNoCapacityMeter,
 	}
 	if !direct {
 		metrics = deliveryMetrics{
@@ -414,6 +416,7 @@ func (f *TxFetcher) Enqueue(peer string, version uint, txs []*types.Transaction,
 			knownMeter:       txBroadcastKnownMeter,
 			underpricedMeter: txBroadcastUnderpricedMeter,
 			otherRejectMeter: txBroadcastOtherRejectMeter,
+			noCapacityMeter:  txBroadcastNoCapacityMeter,
 		}
 	}
 	// Keep track of all the propagated transactions
@@ -505,16 +508,21 @@ func (f *TxFetcher) Enqueue(peer string, version uint, txs []*types.Transaction,
 				break
 			}
 		}
-		otherreject, executed := f.handleAddErrors(hashes, errs, metrics)
+		otherreject, nocapacity, executed := f.handleAddErrors(hashes, errs, metrics)
 
 		// Notify the tracker which txs from this peer were accepted.
 		if f.onAccepted != nil && len(accepted) > 0 {
 			f.onAccepted(peer, accepted)
 		}
-		// If 'other reject' is >25% of the deliveries in any batch, sleep a bit
-		// to throttle the misbehaving peer.
-		if otherreject > int64((len(hashes)+3)/4) {
-			log.Debug("Peer delivering stale or invalid transactions", "rejected", otherreject)
+		// If more than 25% of the batch was refused, sleep a bit to throttle
+		// the peer. Capacity refusals count towards this (the backpressure is
+		// intended) but are reported separately.
+		if refused := otherreject + nocapacity; refused > int64((len(hashes)+3)/4) {
+			if nocapacity > otherreject {
+				log.Debug("Peer delivering transactions faster than there is room for", "refused", nocapacity)
+			} else {
+				log.Debug("Peer delivering stale or invalid transactions", "rejected", otherreject)
+			}
 			delay += 200 * time.Millisecond
 		}
 		// Rejections after executing validation code are far costlier than
@@ -577,7 +585,7 @@ func (f *TxFetcher) chargeFrameDebt(peer string, charge time.Duration) time.Dura
 
 // handleAddErrors tracks pool rejections. Rejections reached after executing
 // validation code are additionally counted in executed.
-func (f *TxFetcher) handleAddErrors(txs []common.Hash, errs []error, metrics deliveryMetrics) (otherreject, executed int64) {
+func (f *TxFetcher) handleAddErrors(txs []common.Hash, errs []error, metrics deliveryMetrics) (otherreject, nocapacity, executed int64) {
 	var (
 		duplicate   int64
 		underpriced int64
@@ -600,6 +608,12 @@ func (f *TxFetcher) handleAddErrors(txs []common.Hash, errs []error, metrics del
 			f.underpriced.Add(txs[i], f.realTime())
 			underpriced++
 
+		// Refused for lack of room, not for anything wrong with the tx. It is
+		// not added to the underpriced set, so it can be fetched again when
+		// announced again.
+		case errors.Is(err, txpool.ErrOutOfCapacity):
+			nocapacity++
+
 		default:
 			otherreject++
 		}
@@ -607,7 +621,8 @@ func (f *TxFetcher) handleAddErrors(txs []common.Hash, errs []error, metrics del
 	metrics.knownMeter.Mark(duplicate)
 	metrics.underpricedMeter.Mark(underpriced)
 	metrics.otherRejectMeter.Mark(otherreject)
-	return otherreject, executed
+	metrics.noCapacityMeter.Mark(nocapacity)
+	return otherreject, nocapacity, executed
 }
 
 // Drop should be called when a peer disconnects. It cleans up all the internal
@@ -662,6 +677,7 @@ func (f *TxFetcher) loop() {
 			knownMeter:       txReplyKnownMeter,
 			underpricedMeter: txReplyUnderpricedMeter,
 			otherRejectMeter: txReplyOtherRejectMeter,
+			noCapacityMeter:  txReplyNoCapacityMeter,
 		})
 
 		select {

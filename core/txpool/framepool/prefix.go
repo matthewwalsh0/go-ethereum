@@ -27,12 +27,15 @@ import (
 	"github.com/ethereum/go-ethereum/params"
 )
 
+// PQDevnetMaxVerifyGas replaces EIP-8141's MAX_VERIFY_GAS of 100k on the PQ
+// PoC devnet: an account created by the EIP-8130 Keystore in the deploy frame
+// uses about 57k execution gas there, which with an SLH-DSA-SHA2-128s proof
+// frame (30.1k) and the VERIFY frame does not fit 100k.
+const PQDevnetMaxVerifyGas uint64 = 150_000
+
 // Public-mempool policy limits from EIP-8141 (not consensus parameters).
-// MaxVerifyGas is raised from 100k on the devnet so a post-quantum account
-// can be created by the EIP-8130 Keystore and verify a post-quantum signature
-// in the same prefix, including leanSPHINCS with its EVM verifier (~82k gas).
 const (
-	MaxVerifyGas                            uint64 = 200_000
+	MaxVerifyGas                            uint64 = PQDevnetMaxVerifyGas
 	MaxVerifyStateGas                       uint64 = 500_000
 	MaxPendingTxsUsingNonCanonicalPaymaster        = 1
 )
@@ -43,65 +46,49 @@ var (
 )
 
 // Prefix describes a recognized validation prefix. Optional frame indexes are
-// -1 when absent. End is the inclusive index of the payment-approving frame,
-// always within the classified frame list, and Payer is that frame's resolved
-// target, which APPROVE makes the payer. ExecutionGas includes all
-// signature-validation gas, while StateGas includes only the declared prefix
-// state budgets. ExpiryDeadline is meaningful only when ExpiryFrame is present;
-// equality with the head timestamp is valid. Recent roots expire at
-// OldestRootSlot + recentRootLength; NewestRootSlot also bounds rollback validity.
+// -1 when absent. ProofFrames counts the proof frames leading the prefix. End
+// is the inclusive index of the payment-approving frame, always within the
+// classified frame list, and Payer is that frame's resolved target, which
+// APPROVE makes the payer. ExecutionGas and StateGas are the declared prefix
+// budgets, the proof frames' included. ExpiryDeadline is meaningful only when
+// ExpiryFrame is present; equality with the head timestamp is valid.
 type Prefix struct {
-	ExpiryFrame     int
-	ExpiryDeadline  uint64
-	RecentRootFrame int
-	OldestRootSlot  uint64
-	NewestRootSlot  uint64
-	DeployFrame     int
-	VerifyFrame     int
-	PayFrame        int
-	End             int
-	Payer           common.Address
-	ExecutionGas    uint64
-	StateGas        uint64
+	ProofFrames    int
+	ExpiryFrame    int
+	ExpiryDeadline uint64
+	DeployFrame    int
+	VerifyFrame    int
+	PayFrame       int
+	End            int
+	Payer          common.Address
+	ExecutionGas   uint64
+	StateGas       uint64
 }
 
 // ClassifyPrefix recognizes the public-mempool validation shapes without state
-// access or signature verification. Consensus static validation is separate.
-// A deploy follows the optional expiry and recent-root verifiers. Later DEFAULT
-// frames are post-ops, not deploys.
-func ClassifyPrefix(frames []types.Frame, sender common.Address, signatures types.SignatureList) (Prefix, error) {
-	prefix := Prefix{ExpiryFrame: -1, RecentRootFrame: -1, DeployFrame: -1, VerifyFrame: -1, PayFrame: -1, End: -1}
+// access or proof verification. Consensus static validation is separate. Any
+// number of proof frames may lead the prefix. A deploy must be the first shape
+// frame after them: immediately after the proof frames, or after an optional
+// expiry frame following them. Later DEFAULT frames are post-ops, not deploys.
+func ClassifyPrefix(frames []types.Frame, sender common.Address) (Prefix, error) {
+	prefix := Prefix{ExpiryFrame: -1, DeployFrame: -1, VerifyFrame: -1, PayFrame: -1, End: -1}
 	invalid := func(reason string) (Prefix, error) {
 		return Prefix{}, fmt.Errorf("%w: %s", ErrInvalidPrefix, reason)
 	}
 	start := 0
+	for start < len(frames) && frames[start].Mode == types.ModeProof {
+		start++
+	}
+	prefix.ProofFrames = start
 	for i := range frames {
 		if frames[i].IsExpiryVerifier() {
-			if i != 0 || frames[i].Flags != 0 || len(frames[i].Data) != params.FrameTxExpiryDataLen {
-				return invalid("expiry must be first with zero flags and an 8-byte deadline")
+			if i != prefix.ProofFrames || frames[i].Flags != 0 || len(frames[i].Data) != params.FrameTxExpiryDataLen {
+				return invalid("expiry must follow the proof frames with zero flags and an 8-byte deadline")
 			}
 			prefix.ExpiryFrame = i
 			prefix.ExpiryDeadline = binary.BigEndian.Uint64(frames[i].Data)
-			start = 1
+			start = i + 1
 		}
-	}
-	for i := range frames {
-		frame := &frames[i]
-		if frame.Mode != types.ModeVerify || frame.ResolvedTarget(sender) != params.RecentRootAddress {
-			continue
-		}
-		if prefix.RecentRootFrame >= 0 || i != start || frame.Flags != 0 || (frame.Value != nil && !frame.Value.IsZero()) || frame.GasLimits.State != 0 ||
-			len(frame.Data) == 0 || len(frame.Data)%recentRootTupleBytes != 0 || len(frame.Data) > maxRecentRootReferences*recentRootTupleBytes {
-			return invalid("invalid recent root verifier shape or position")
-		}
-		prefix.RecentRootFrame = i
-		prefix.OldestRootSlot = ^uint64(0)
-		for offset := 0; offset < len(frame.Data); offset += recentRootTupleBytes {
-			slot := binary.BigEndian.Uint64(frame.Data[offset+32 : offset+40])
-			prefix.OldestRootSlot = min(prefix.OldestRootSlot, slot)
-			prefix.NewestRootSlot = max(prefix.NewestRootSlot, slot)
-		}
-		start++
 	}
 	if start < len(frames) && frames[start].Mode == types.ModeDefault && frames[start].Flags == 0 {
 		prefix.DeployFrame = start
@@ -128,13 +115,7 @@ func ClassifyPrefix(frames []types.Frame, sender common.Address, signatures type
 		return invalid("invalid sender verification flags")
 	}
 	prefix.Payer = frames[prefix.End].ResolvedTarget(sender)
-	postTx := false
 	for i := range frames {
-		if frames[i].Mode == types.ModePostTx {
-			postTx = true
-		} else if postTx {
-			return invalid("execution frame after POST_TX")
-		}
 		if i <= prefix.End {
 			if frames[i].Flags&types.AtomicBatchFlag != 0 {
 				return invalid("atomic batch in validation prefix")
@@ -149,13 +130,6 @@ func ClassifyPrefix(frames []types.Frame, sender common.Address, signatures type
 		} else if frames[i].Mode == types.ModeVerify {
 			return invalid("VERIFY after validation prefix")
 		}
-	}
-	for i := range signatures {
-		gas := types.FrameTxSignatureGas(&signatures[i])
-		if gas > MaxVerifyGas-prefix.ExecutionGas {
-			return Prefix{}, ErrPrefixGasLimit
-		}
-		prefix.ExecutionGas += gas
 	}
 	return prefix, nil
 }

@@ -33,6 +33,9 @@ import (
 
 // hookedStateDB represents a statedb which emits calls to tracing-hooks
 // on state operations.
+//
+// Note, NewTracerView unwraps it to suspend access list recording for tracer
+// reads; any other wrapper of StateDB must be handled there as well.
 type hookedStateDB struct {
 	inner *StateDB
 	hooks *tracing.Hooks
@@ -99,22 +102,6 @@ func (s *hookedStateDB) GetState(addr common.Address, hash common.Hash) common.H
 	return s.inner.GetState(addr, hash)
 }
 
-func (s *hookedStateDB) GetTransactionAccount(addr common.Address) TransactionAccount {
-	return s.inner.GetTransactionAccount(addr)
-}
-
-func (s *hookedStateDB) GetTransactionState(addr common.Address, key common.Hash) common.Hash {
-	return s.inner.GetTransactionState(addr, key)
-}
-
-func (s *hookedStateDB) GetTransactionDiff() *TransactionDiff {
-	return s.inner.GetTransactionDiff()
-}
-
-func (s *hookedStateDB) AddSlotToAccessListOnly(addr common.Address, slot common.Hash) {
-	s.inner.AddSlotToAccessListOnly(addr, slot)
-}
-
 func (s *hookedStateDB) GetTransientState(addr common.Address, key common.Hash) common.Hash {
 	return s.inner.GetTransientState(addr, key)
 }
@@ -125,6 +112,14 @@ func (s *hookedStateDB) ClearTransientStorage() {
 
 func (s *hookedStateDB) SetTransientState(addr common.Address, key, value common.Hash) {
 	s.inner.SetTransientState(addr, key, value)
+}
+
+func (s *hookedStateDB) SetPendingDelegation(addr, target common.Address) {
+	s.inner.SetPendingDelegation(addr, target)
+}
+
+func (s *hookedStateDB) ApplyPendingDelegations() {
+	s.inner.applyPendingDelegations(s.SetCode)
 }
 
 func (s *hookedStateDB) HasSelfDestructed(addr common.Address) bool {
@@ -177,10 +172,6 @@ func (s *hookedStateDB) AddPreimage(hash common.Hash, bytes []byte) {
 
 func (s *hookedStateDB) Witness() *stateless.Witness {
 	return s.inner.Witness()
-}
-
-func (s *hookedStateDB) AccessEvents() *AccessEvents {
-	return s.inner.AccessEvents()
 }
 
 func (s *hookedStateDB) SubBalance(addr common.Address, amount *uint256.Int, reason tracing.BalanceChangeReason) uint256.Int {

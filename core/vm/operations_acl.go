@@ -231,7 +231,7 @@ func makeCallVariantGasCallEIP2929(oldCalculator gasFunc, addressPosition int) g
 			evm.StateDB.AddAddressToAccessList(addr)
 			// Charge the remaining difference here already, to correctly calculate available
 			// gas for call
-			if !contract.chargeExecution(coldCost, evm.Config.Tracer, tracing.GasChangeCallStorageColdAccess) {
+			if !contract.chargeExecution(coldCost, evm.Config.Tracer, tracing.GasChangeIgnored) {
 				return GasCosts{}, ErrOutOfGas
 			}
 		}
@@ -244,11 +244,15 @@ func makeCallVariantGasCallEIP2929(oldCalculator gasFunc, addressPosition int) g
 		if warmAccess || err != nil {
 			return gasCost, err
 		}
+		// The charges above use GasChangeIgnored: they sit inside the interpreter's
+		// opcode event, which reports the opcode's whole budget movement exactly once.
+
 		// In case of a cold access, we temporarily add the cold charge back, and also
 		// add it to the returned gas. By adding it to the return, it will be charged
 		// outside of this function, as part of the dynamic gas, and that will make it
 		// also become correctly reported to tracers.
 		contract.Gas.ExecutionGas += coldCost
+		contract.Gas.UsedExecutionGas -= coldCost
 
 		gas := gasCost.ExecutionGas
 		var overflow bool
@@ -383,7 +387,7 @@ func makeCallVariantGasCallEIP7702(intrinsicFunc intrinsicGasFunc, coldCost uint
 
 			// Charge the remaining difference here already, to correctly calculate
 			// available gas for call
-			if !contract.chargeExecution(eip2929Cost, evm.Config.Tracer, tracing.GasChangeCallStorageColdAccess) {
+			if !contract.chargeExecution(eip2929Cost, evm.Config.Tracer, tracing.GasChangeIgnored) {
 				return GasCosts{}, ErrOutOfGas
 			}
 		}
@@ -404,15 +408,17 @@ func makeCallVariantGasCallEIP7702(intrinsicFunc intrinsicGasFunc, coldCost uint
 			return GasCosts{}, ErrOutOfGas
 		}
 
-		// Check if code is a delegation and if so, charge for resolution.
-		if target, ok := types.ParseDelegation(evm.StateDB.GetCode(addr)); ok {
+		// Check if code is a delegation and if so, charge for resolution. A
+		// delegation at a protocol verifier's address is not followed, since
+		// every call to it halts (EIP-8141).
+		if target, ok := types.ParseDelegation(evm.StateDB.GetCode(addr)); ok && !evm.IsProtocolVerifier(addr) {
 			if evm.StateDB.AddressInAccessList(target) {
 				eip7702Cost = params.WarmStorageReadCostEIP2929
 			} else {
 				evm.StateDB.AddAddressToAccessList(target)
 				eip7702Cost = coldCost
 			}
-			if !contract.chargeExecution(eip7702Cost, evm.Config.Tracer, tracing.GasChangeCallStorageColdAccess) {
+			if !contract.chargeExecution(eip7702Cost, evm.Config.Tracer, tracing.GasChangeIgnored) {
 				return GasCosts{}, ErrOutOfGas
 			}
 			// The delegated address has passed its gas check; record it in the
@@ -426,6 +432,9 @@ func makeCallVariantGasCallEIP7702(intrinsicFunc intrinsicGasFunc, coldCost uint
 		if err != nil {
 			return GasCosts{}, err
 		}
+		// The charges above use GasChangeIgnored: they sit inside the interpreter's
+		// opcode event, which reports the opcode's whole budget movement exactly once.
+
 		// Temporarily add the gas charge back to the contract and return value. By
 		// adding it to the return, it will be charged outside of this function, as
 		// part of the dynamic gas. This will ensure it is correctly reported to
@@ -464,15 +473,19 @@ func makeCallVariantGasCallEIP7702(intrinsicFunc intrinsicGasFunc, coldCost uint
 func makeCallVariantGasCallEIP8037(executionFunc executionGasFunc, stateGasFunc stateGasFunc, coldCost uint64) gasFunc {
 	return func(evm *EVM, contract *Contract, stack *Stack, mem *Memory, memorySize uint64) (GasCosts, error) {
 		var (
+			gasCopy     = contract.Gas
 			eip2929Cost uint64
 			eip7702Cost uint64
 			addr        = common.Address(stack.back(1).Bytes20())
 		)
+		// Charges are temporary, for affordability checks and forwarding.
+		defer func() { contract.Gas = gasCopy }()
+
 		// EIP-2929 cold access check.
 		if !evm.StateDB.AddressInAccessList(addr) {
 			evm.StateDB.AddAddressToAccessList(addr)
 			eip2929Cost = coldCost - params.WarmStorageReadCostEIP2929
-			if !contract.chargeExecution(eip2929Cost, evm.Config.Tracer, tracing.GasChangeCallStorageColdAccess) {
+			if !contract.chargeExecution(eip2929Cost, evm.Config.Tracer, tracing.GasChangeIgnored) {
 				return GasCosts{}, ErrOutOfGas
 			}
 		}
@@ -486,19 +499,20 @@ func makeCallVariantGasCallEIP8037(executionFunc executionGasFunc, stateGasFunc 
 		// Charge intrinsic cost directly (execution gas). This must happen
 		// BEFORE state gas to prevent reservoir inflation, and also serves
 		// as the OOG guard before stateful operations.
-		if !contract.chargeExecution(executionCost, evm.Config.Tracer, tracing.GasChangeCallOpCode) {
+		if !contract.chargeExecution(executionCost, evm.Config.Tracer, tracing.GasChangeIgnored) {
 			return GasCosts{}, ErrOutOfGas
 		}
 
-		// EIP-7702 delegation check.
-		if target, ok := types.ParseDelegation(evm.StateDB.GetCode(addr)); ok {
+		// EIP-7702 delegation check. A delegation at a protocol verifier's
+		// address is not followed, since every call to it halts (EIP-8141).
+		if target, ok := types.ParseDelegation(evm.StateDB.GetCode(addr)); ok && !evm.IsProtocolVerifier(addr) {
 			if evm.StateDB.AddressInAccessList(target) {
 				eip7702Cost = params.WarmAccountAccessAmsterdam
 			} else {
 				evm.StateDB.AddAddressToAccessList(target)
 				eip7702Cost = coldCost
 			}
-			if !contract.chargeExecution(eip7702Cost, evm.Config.Tracer, tracing.GasChangeCallStorageColdAccess) {
+			if !contract.chargeExecution(eip7702Cost, evm.Config.Tracer, tracing.GasChangeIgnored) {
 				return GasCosts{}, ErrOutOfGas
 			}
 			// The delegated address has passed its gas check; record it in the
@@ -513,7 +527,7 @@ func makeCallVariantGasCallEIP8037(executionFunc executionGasFunc, stateGasFunc 
 			return GasCosts{}, err
 		}
 		if stateGas > 0 {
-			if _, ok := contract.Gas.ChargeState(stateGas); !ok {
+			if !contract.chargeState(stateGas, evm.Config.Tracer, tracing.GasChangeIgnored) {
 				return GasCosts{}, ErrOutOfGas
 			}
 		}
@@ -523,11 +537,6 @@ func makeCallVariantGasCallEIP8037(executionFunc executionGasFunc, stateGasFunc 
 		if err != nil {
 			return GasCosts{}, err
 		}
-
-		// Temporarily undo direct execution charges for tracer reporting.
-		// The interpreter will charge the returned totalCost.
-		contract.Gas.ExecutionGas += eip2929Cost + eip7702Cost + executionCost
-		contract.Gas.UsedExecutionGas -= eip2929Cost + eip7702Cost + executionCost
 
 		// Aggregate total cost.
 		var (
@@ -543,6 +552,6 @@ func makeCallVariantGasCallEIP8037(executionFunc executionGasFunc, stateGasFunc 
 		if totalCost, overflow = math.SafeAdd(totalCost, evm.callGasTemp); overflow {
 			return GasCosts{}, ErrGasUintOverflow
 		}
-		return GasCosts{ExecutionGas: totalCost}, nil
+		return GasCosts{ExecutionGas: totalCost, StateGas: stateGas}, nil
 	}
 }

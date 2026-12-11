@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"iter"
+	"math/big"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -41,6 +42,44 @@ type Receipt struct {
 	// Frame transaction receipt fields.
 	Payer         []byte       `rlp:"-"`
 	FrameReceipts rlp.RawValue `rlp:"-"`
+}
+
+func newReceipt(tr *types.Receipt) Receipt {
+	r := Receipt{TxType: tr.Type, GasUsed: tr.CumulativeGasUsed}
+	if tr.Type == types.FrameTxType {
+		// The network shape of a frame receipt is its storage encoding:
+		// [gasUsed, payer, frameReceipts].
+		stored, _ := rlp.EncodeToBytes((*types.ReceiptForStorage)(tr))
+		content, _, _ := rlp.SplitList(stored)
+		_, content, _ = rlp.SplitUint64(content)
+		r.Payer, r.FrameReceipts, _ = rlp.SplitString(content)
+		return r
+	}
+	if tr.PostState != nil {
+		r.PostStateOrStatus = tr.PostState
+	} else {
+		r.PostStateOrStatus = new(big.Int).SetUint64(tr.Status).Bytes()
+	}
+	r.Logs, _ = rlp.EncodeToBytes(tr.Logs)
+	return r
+}
+
+// EncodeRLP implements rlp.Encoder, writing the network shape of the receipt.
+func (r *Receipt) EncodeRLP(out io.Writer) error {
+	w := rlp.NewEncoderBuffer(out)
+	l := w.List()
+	w.WriteUint64(uint64(r.TxType))
+	if r.TxType == types.FrameTxType {
+		w.WriteUint64(r.GasUsed)
+		w.WriteBytes(r.Payer)
+		w.Write(r.FrameReceipts)
+	} else {
+		w.WriteBytes(r.PostStateOrStatus)
+		w.WriteUint64(r.GasUsed)
+		w.Write(r.Logs)
+	}
+	w.ListEnd(l)
+	return w.Flush()
 }
 
 // encodeForHash encodes a receipt for the block receiptsRoot derivation.
@@ -222,17 +261,9 @@ type ReceiptList struct {
 func NewReceiptList(trs []*types.Receipt) *ReceiptList {
 	rl := new(ReceiptList)
 	for _, tr := range trs {
-		// The network encoding is the storage encoding with the tx type prepended.
-		stored, _ := rlp.EncodeToBytes((*types.ReceiptForStorage)(tr))
-		content, _, _ := rlp.SplitList(stored)
-		var buf bytes.Buffer
-		w := rlp.NewEncoderBuffer(&buf)
-		l := w.List()
-		w.WriteUint64(uint64(tr.Type))
-		w.Write(content)
-		w.ListEnd(l)
-		w.Flush()
-		rl.items.AppendRaw(buf.Bytes())
+		r := newReceipt(tr)
+		encoded, _ := rlp.EncodeToBytes(&r)
+		rl.items.AppendRaw(encoded)
 	}
 	return rl
 }
@@ -281,9 +312,12 @@ func (rl *ReceiptList) Derivable() types.DerivableList {
 	var bloomBuf [6]byte
 	return newDerivableRawList(&rl.items, func(data []byte, outbuf *bytes.Buffer) {
 		var r Receipt
-		if r.decode(data) == nil {
-			r.encodeForHash(&bloomBuf, outbuf)
+		if r.decode(data) != nil {
+			// Write invalid data to corrupt the receipt root
+			outbuf.WriteByte(0x00)
+			return
 		}
+		r.encodeForHash(&bloomBuf, outbuf)
 	})
 }
 

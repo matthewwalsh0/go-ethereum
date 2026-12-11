@@ -178,6 +178,13 @@ func (ec *Client) getBlock(ctx context.Context, method string, args ...interface
 	if head.TxHash != types.EmptyTxsHash && len(body.Transactions) == 0 {
 		return nil, errors.New("server returned empty transaction list but block header indicates transactions")
 	}
+	emptyWithdrawals := head.WithdrawalsHash == nil || *head.WithdrawalsHash == types.EmptyWithdrawalsHash
+	if emptyWithdrawals && len(body.Withdrawals) > 0 {
+		return nil, errors.New("server returned non-empty withdrawal list but block header indicates no withdrawals")
+	}
+	if !emptyWithdrawals && len(body.Withdrawals) == 0 {
+		return nil, errors.New("server returned empty withdrawal list but block header indicates withdrawals")
+	}
 	// Load uncles because they are not included in the block response.
 	var uncles []*types.Header
 	if len(body.UncleHashes) > 0 {
@@ -627,7 +634,7 @@ func (ec *Client) SuggestGasTipCap(ctx context.Context) (*big.Int, error) {
 	return (*big.Int)(&hex), nil
 }
 
-// BlobBaseFee retrieves the current blob base fee.
+// BlobBaseFee retrieves the blob base fee of the next block.
 func (ec *Client) BlobBaseFee(ctx context.Context) (*big.Int, error) {
 	var hex hexutil.Big
 	if err := ec.c.CallContext(ctx, &hex, "eth_blobBaseFee"); err != nil {
@@ -645,6 +652,10 @@ type feeHistoryResultMarshaling struct {
 
 // FeeHistory retrieves the fee market history.
 func (ec *Client) FeeHistory(ctx context.Context, blockCount uint64, lastBlock *big.Int, rewardPercentiles []float64) (*ethereum.FeeHistory, error) {
+	// Avoid rewardPercentiles being 'null'.
+	if rewardPercentiles == nil {
+		rewardPercentiles = []float64{}
+	}
 	var res feeHistoryResultMarshaling
 	if err := ec.c.CallContext(ctx, &res, "eth_feeHistory", hexutil.Uint(blockCount), toBlockNumArg(lastBlock), rewardPercentiles); err != nil {
 		return nil, err

@@ -81,6 +81,15 @@ func (tt *TransactionTest) Run() error {
 		if err != nil {
 			return
 		}
+		// Gas limit cap and set code checks shared with core and the txpool
+		if err = core.CheckGasLimitCap(tx.Gas(), rules); err != nil {
+			return
+		}
+		if tx.Type() == types.SetCodeTxType {
+			if err = core.CheckSetCodeTx(tx.To(), tx.SetCodeAuthorizations()); err != nil {
+				return
+			}
+		}
 		// Intrinsic cost
 		value, overflow := uint256.FromBig(tx.Value())
 		if overflow {
@@ -88,7 +97,12 @@ func (tt *TransactionTest) Run() error {
 		}
 		var cost uint64
 		if tx.Type() == types.FrameTxType {
-			cost, err = core.FrameTxIntrinsicGas(tx.Frames(), tx.FrameSignatures(), sender, tx.FrameNonceKeys(), tx.Nonce())
+			// The EIP-8141 static constraints are part of a frame
+			// transaction's validity; its claims are checked at execution.
+			if err = tx.FrameTxValidateStatic(); err != nil {
+				return
+			}
+			cost, err = core.FrameTxIntrinsicGas(tx.Frames(), sender)
 		} else {
 			cost, err = core.IntrinsicGas(tx.Data(), tx.AccessList(), tx.SetCodeAuthorizations(), sender, tx.To(), value, rules)
 		}
@@ -100,7 +114,8 @@ func (tt *TransactionTest) Run() error {
 			return sender, hash, 0, fmt.Errorf("insufficient gas ( %d < %d )", tx.Gas(), requiredGas)
 		}
 
-		if rules.IsPrague {
+		// A frame transaction derives its gas limit from the calldata floor.
+		if rules.IsPrague && tx.Type() != types.FrameTxType {
 			var floorDataGas uint64
 			floorDataGas, err = core.FloorDataGas(rules, sender, tx.To(), value, tx.Data(), tx.AccessList())
 			if err != nil {
@@ -132,6 +147,7 @@ func (tt *TransactionTest) Run() error {
 		{"Prague", true},
 		{"Osaka", true},
 		{"Amsterdam", true},
+		{"Bogota", true},
 	} {
 		expected := tt.Result[testcase.name]
 		if expected == nil {

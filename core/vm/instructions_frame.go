@@ -43,16 +43,17 @@ type FrameChargeKey struct {
 // frame transaction. It is shared by all frames of the transaction.
 type FrameContext struct {
 	Sender               common.Address
-	NonceSeq             uint64
-	NonceKeys            []uint256.Int
-	LegacyNonce          uint64
+	Nonce                uint64
 	MaxPriorityFeePerGas *uint256.Int
-	MaxFeePerGas         *uint256.Int
-	MaxFeePerBlobGas     *uint256.Int
-	MaxCost              *uint256.Int
+	MaxFee               *uint256.Int // fee budget covering execution, state and blob gas
+	MaxCost              *uint256.Int // escrow collected from the payer on payment approval
 	SigHash              common.Hash
 	Frames               []types.Frame
-	Signatures           types.SignatureList
+
+	// Claims holds the claims the transaction's proof frames prove, as
+	// HASCLAIM tests them. The proof frames run before any other frame, so
+	// the set is fixed once execution reaches code that can read it.
+	Claims map[types.Claim]struct{}
 
 	CurrentFrame int
 
@@ -73,13 +74,34 @@ type FrameContext struct {
 	// owner is still executing, its receipt entry otherwise — and clears
 	// the entry either way.
 	ChargeOwners map[FrameChargeKey]int
-
-	assertionDiff *assertionDiffCache
 }
 
 // CurrentTarget returns the resolved target of the currently executing frame.
 func (fc *FrameContext) CurrentTarget() common.Address {
 	return fc.Frames[fc.CurrentFrame].ResolvedTarget(fc.Sender)
+}
+
+// InPureContext reports whether the executing code runs in the pure context
+// of a PROOF frame's verifier. The pure context lasts for the whole proof
+// frame: its verifier can call nothing but the active precompiles, so every
+// call depth within the frame belongs to it.
+func (fc *FrameContext) InPureContext() bool {
+	return fc != nil && fc.Frames[fc.CurrentFrame].Mode == types.ModeProof
+}
+
+// HasClaim reports whether the transaction proves the claim (verifier, key,
+// msg), compared as whole 32-byte words with the claims of its proof frames.
+func (fc *FrameContext) HasClaim(verifier, key, msg common.Hash) bool {
+	_, ok := fc.Claims[types.Claim{Verifier: verifier, Key: key, Msg: msg}]
+	return ok
+}
+
+// ProvesSecp256k1Signature reports whether the transaction proves the
+// secp256k1 signature of addr over its signature hash: the claim
+// (SECP256K1_VERIFIER, addr, sig_hash) of one of its proof frames, as the
+// default code tests it.
+func (fc *FrameContext) ProvesSecp256k1Signature(addr common.Address) bool {
+	return fc.HasClaim(types.AddressClaimKey(params.Secp256k1VerifierAddress), types.AddressClaimKey(addr), fc.SigHash)
 }
 
 // FrameContextSnapshot captures the mutable, transaction-scoped fields of a
@@ -130,23 +152,30 @@ func (fc *FrameContext) RestoreSnapshot(s FrameContextSnapshot) {
 	}
 }
 
-// CreditStateRefund credits a state-gas refill to the frame that paid the
-// charge. The refill lowers the owner's attributed state gas: back into the
-// executing frame's pool when it is the owner, or out of the owner's receipt
-// otherwise, returning the amount to the payer at settlement without
-// granting the executing frame budget it never declared.
-func (fc *FrameContext) CreditStateRefund(budget *GasBudget, owner int, amount uint64) {
+// CreditStateRefund attributes a state-gas refill of a slot creation charge
+// to the frame that paid it. It returns the share the executing frame's
+// budget is refilled with: the full amount when it owns the charge, zero
+// otherwise, in which case the refill lowers the owner's receipt instead and
+// returns to the payer at settlement without granting the executing frame
+// budget it never declared.
+func (fc *FrameContext) CreditStateRefund(key FrameChargeKey, amount uint64) uint64 {
+	owner, ok := fc.ChargeOwners[key]
+	if !ok {
+		// Unreachable: every frame-transaction creation charge records its
+		// owner. Default to the executing frame.
+		owner = fc.CurrentFrame
+	}
+	delete(fc.ChargeOwners, key)
 	if owner == fc.CurrentFrame {
-		budget.RefundState(amount)
-		return
+		return amount
 	}
 	fc.Receipts[owner].StateGasUsed -= amount
+	return 0
 }
 
 // FrameApprove validates and performs an APPROVE of the given scope for the
-// currently executing frame. Payment approval consumes the selected nonce
-// domains and escrows the maximum cost. State growth is charged to budget;
-// protocol nonce accesses neither warm slots nor use SSTORE pricing.
+// currently executing frame. Payment approval consumes the sender nonce and
+// escrows the maximum cost. State growth is charged to budget.
 func FrameApprove(statedb StateDB, fc *FrameContext, budget *GasBudget, scope uint64) error {
 	frame := &fc.Frames[fc.CurrentFrame]
 	target := frame.ResolvedTarget(fc.Sender)
@@ -177,34 +206,16 @@ func FrameApprove(statedb StateDB, fc *FrameContext, budget *GasBudget, scope ui
 		fc.SenderApproved = true
 	}
 	if scope&types.ApprovePayment != 0 {
-		if types.HasLegacyNonceKeys(fc.NonceKeys) {
-			nonce := statedb.GetNonce(fc.Sender)
-			if nonce == stdmath.MaxUint64 {
-				return ErrNonceUintOverflow
-			}
-			if statedb.Empty(fc.Sender) {
-				if _, ok := budget.Charge(GasCosts{StateGas: params.AccountCreationSize * params.CostPerStateByte}); !ok {
-					return ErrOutOfGas
-				}
-			}
-			statedb.SetNonce(fc.Sender, nonce+1, tracing.NonceChangeEoACall)
-		} else {
-			var slots [params.FrameTxMaxNonceKeys]common.Hash
-			var stateGas uint64
-			for i := range fc.NonceKeys {
-				slots[i] = types.FrameTxNonceSlot(fc.Sender, &fc.NonceKeys[i])
-				if statedb.GetState(params.NonceManagerAddress, slots[i]) == (common.Hash{}) {
-					stateGas += params.StorageCreationSize * params.CostPerStateByte
-				}
-			}
-			if _, ok := budget.Charge(GasCosts{StateGas: stateGas}); !ok {
+		nonce := statedb.GetNonce(fc.Sender)
+		if nonce == stdmath.MaxUint64 {
+			return ErrNonceUintOverflow
+		}
+		if statedb.Empty(fc.Sender) {
+			if _, ok := budget.Charge(GasCosts{StateGas: params.AccountCreationSize * params.CostPerStateByte}); !ok {
 				return ErrOutOfGas
 			}
-			seq := common.Hash(new(uint256.Int).SetUint64(fc.NonceSeq + 1).Bytes32())
-			for i := range fc.NonceKeys {
-				statedb.SetState(params.NonceManagerAddress, slots[i], seq)
-			}
 		}
+		statedb.SetNonce(fc.Sender, nonce+1, tracing.NonceChangeEoACall)
 		statedb.SubBalance(target, fc.MaxCost, tracing.BalanceDecreaseGasBuy)
 		payer := target
 		fc.Payer = &payer
@@ -223,9 +234,6 @@ func opApprove(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 	offset := scope.Stack.pop()
 	length := scope.Stack.pop()
 	scopeArg := scope.Stack.pop()
-	if fc.Frames[fc.CurrentFrame].Mode == types.ModePostTx {
-		return nil, ErrWriteProtection
-	}
 
 	if scope.Contract.Address() != fc.CurrentTarget() {
 		return nil, ErrExecutionReverted
@@ -247,6 +255,25 @@ func frameByIndex(fc *FrameContext, index *uint256.Int) (*types.Frame, error) {
 		return nil, errInvalidTxParam
 	}
 	return &fc.Frames[i], nil
+}
+
+// readableFrameData returns the data of the chosen frame, or an exceptional
+// halt when the executing frame may not read it: a proof frame reads no
+// frame's data, and no frame reads the data of a proof frame. Only its
+// verifier receives the proof, so a proof never reaches the execution of
+// another frame.
+func readableFrameData(fc *FrameContext, index *uint256.Int) ([]byte, error) {
+	if fc.InPureContext() {
+		return nil, errInvalidTxParam
+	}
+	frame, err := frameByIndex(fc, index)
+	if err != nil {
+		return nil, err
+	}
+	if frame.Mode == types.ModeProof {
+		return nil, errInvalidTxParam
+	}
+	return frame.Data, nil
 }
 
 func pushWord(scope *ScopeContext, word []byte) {
@@ -277,17 +304,13 @@ func opTxParam(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 	case 0x00:
 		pushUint(scope, types.FrameTxType)
 	case 0x01:
-		pushUint(scope, fc.NonceSeq)
+		pushUint(scope, fc.Nonce)
 	case 0x02:
 		pushAddress(scope, fc.Sender)
 	case 0x03:
 		scope.Stack.push(new(uint256.Int).Set(fc.MaxPriorityFeePerGas))
 	case 0x04:
-		scope.Stack.push(new(uint256.Int).Set(fc.MaxFeePerGas))
-	case 0x05:
-		scope.Stack.push(new(uint256.Int).Set(fc.MaxFeePerBlobGas))
-	case 0x06:
-		scope.Stack.push(new(uint256.Int).Set(fc.MaxCost))
+		scope.Stack.push(new(uint256.Int).Set(fc.MaxFee))
 	case 0x07:
 		pushUint(scope, uint64(len(evm.TxContext.BlobHashes)))
 	case 0x08:
@@ -297,19 +320,8 @@ func opTxParam(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 	case 0x0a:
 		pushUint(scope, uint64(fc.CurrentFrame))
 	case 0x0b:
-		pushUint(scope, uint64(len(fc.Signatures)))
-	case 0x0c:
 		// State gas remaining in the executing frame's pool.
 		pushUint(scope, scope.Contract.Gas.StateGas)
-	case 0x0d:
-		pushUint(scope, fc.LegacyNonce)
-	case 0x0e:
-		pushUint(scope, uint64(len(fc.NonceKeys)))
-	case 0x0f:
-		hash := types.FrameTxNonceKeysHash(fc.NonceKeys)
-		pushWord(scope, hash[:])
-	case 0x10:
-		scope.Stack.push(&fc.NonceKeys[0])
 	default:
 		return nil, errInvalidTxParam
 	}
@@ -327,7 +339,7 @@ func opFrameDataLoad(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) 
 	offset := scope.Stack.pop()
 	frameIndex := scope.Stack.pop()
 
-	frame, err := frameByIndex(fc, &frameIndex)
+	data, err := readableFrameData(fc, &frameIndex)
 	if err != nil {
 		return nil, err
 	}
@@ -335,7 +347,7 @@ func opFrameDataLoad(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) 
 	if overflow {
 		off = stdmath.MaxUint64
 	}
-	pushWord(scope, getData(frame.Data, off, 32))
+	pushWord(scope, getData(data, off, 32))
 	return nil, nil
 }
 
@@ -351,7 +363,7 @@ func opFrameDataCopy(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) 
 	length := scope.Stack.pop()
 	frameIndex := scope.Stack.pop()
 
-	frame, err := frameByIndex(fc, &frameIndex)
+	data, err := readableFrameData(fc, &frameIndex)
 	if err != nil {
 		return nil, err
 	}
@@ -359,7 +371,7 @@ func opFrameDataCopy(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) 
 	if overflow {
 		off = stdmath.MaxUint64
 	}
-	scope.Memory.Set(memOffset.Uint64(), length.Uint64(), getData(frame.Data, off, length.Uint64()))
+	scope.Memory.Set(memOffset.Uint64(), length.Uint64(), getData(data, off, length.Uint64()))
 	return nil, nil
 }
 
@@ -440,84 +452,24 @@ func opFrameParam(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 	return nil, nil
 }
 
-func sigByIndex(fc *FrameContext, index *uint256.Int) (*types.SignatureEntry, error) {
-	i, overflow := index.Uint64WithOverflow()
-	if overflow || i >= uint64(len(fc.Signatures)) {
-		return nil, errInvalidTxParam
-	}
-	return &fc.Signatures[i], nil
-}
-
-// opSigParam implements the SIGPARAM instruction (EIP-8141), giving access
-// to signature-scoped metadata. Each scheme family withholds the metadata
-// the protocol does not define for it: the resolved signer is available only
-// for protocol-validated entries, and the signature byte length only for
-// ARBITRARY entries — the raw signature bytes of protocol-validated schemes,
-// including their length, are not introspectable.
-func opSigParam(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
+// opHasClaim implements the HASCLAIM instruction (EIP-8141), pushing 1 if
+// the transaction proves the claim (verifier, key, msg) and 0 otherwise. The
+// operands are compared as whole words: a verifier with any of its upper 12
+// bytes set matches no claim, and a zero msg is the digest zero, not a
+// stand-in for the canonical signature hash.
+func opHasClaim(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
 	fc := evm.TxContext.FrameContext
 	if fc == nil {
 		return nil, errNoFrameContext
 	}
-	sigIndex := scope.Stack.pop()
-	param := scope.Stack.pop()
-
-	sig, err := sigByIndex(fc, &sigIndex)
-	if err != nil {
-		return nil, err
+	verifier := scope.Stack.pop()
+	key := scope.Stack.pop()
+	msg := scope.Stack.pop()
+	if fc.HasClaim(verifier.Bytes32(), key.Bytes32(), msg.Bytes32()) {
+		pushUint(scope, 1)
+	} else {
+		pushUint(scope, 0)
 	}
-	selector, overflow := param.Uint64WithOverflow()
-	if overflow {
-		return nil, errInvalidTxParam
-	}
-	switch selector {
-	case 0x00:
-		if sig.Scheme == types.FrameTxSchemeArbitrary {
-			return nil, errInvalidTxParam
-		}
-		signer := sig.ResolvedSigner(fc.Sender)
-		pushWord(scope, signer[:])
-	case 0x01:
-		pushUint(scope, sig.Scheme)
-	case 0x02:
-		pushWord(scope, sig.Msg)
-	case 0x03:
-		if sig.Scheme != types.FrameTxSchemeArbitrary {
-			return nil, errInvalidTxParam
-		}
-		pushUint(scope, uint64(len(sig.Signature)))
-	default:
-		return nil, errInvalidTxParam
-	}
-	return nil, nil
-}
-
-// opSigDataCopy implements the SIGDATACOPY instruction (EIP-8141), copying
-// the raw bytes of an ARBITRARY signature entry into memory with
-// CALLDATACOPY semantics. The raw bytes of protocol-validated schemes are
-// not accessible.
-func opSigDataCopy(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
-	fc := evm.TxContext.FrameContext
-	if fc == nil {
-		return nil, errNoFrameContext
-	}
-	memOffset := scope.Stack.pop()
-	dataOffset := scope.Stack.pop()
-	length := scope.Stack.pop()
-	sigIndex := scope.Stack.pop()
-
-	sig, err := sigByIndex(fc, &sigIndex)
-	if err != nil {
-		return nil, err
-	}
-	if sig.Scheme != types.FrameTxSchemeArbitrary {
-		return nil, errInvalidTxParam
-	}
-	off, overflow := dataOffset.Uint64WithOverflow()
-	if overflow {
-		off = stdmath.MaxUint64
-	}
-	scope.Memory.Set(memOffset.Uint64(), length.Uint64(), getData(sig.Signature, off, length.Uint64()))
 	return nil, nil
 }
 
@@ -526,8 +478,7 @@ func memoryApprove(stack *Stack) (uint64, bool) {
 	return calcMemSize64(stack.back(0), stack.back(1))
 }
 
-// memoryFrameDataCopy returns the memory size required by FRAMEDATACOPY and
-// SIGDATACOPY.
+// memoryFrameDataCopy returns the memory size required by FRAMEDATACOPY.
 func memoryFrameDataCopy(stack *Stack) (uint64, bool) {
 	return calcMemSize64(stack.back(0), stack.back(2))
 }

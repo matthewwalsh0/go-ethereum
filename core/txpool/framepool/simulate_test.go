@@ -17,6 +17,7 @@
 package framepool
 
 import (
+	"crypto/ecdsa"
 	"encoding/binary"
 	"errors"
 	"math"
@@ -44,6 +45,33 @@ func approveCode(p *program.Program, scope uint64) []byte {
 
 func verifyFrame(scope uint64) types.Frame {
 	return types.Frame{Mode: types.ModeVerify, Flags: scope, GasLimits: types.Limits{Execution: 40_000}, Value: new(uint256.Int)}
+}
+
+// secp256k1ProofGas is the budget of a secp256k1 proof frame: the verifier's
+// warm access and its cost.
+const secp256k1ProofGas = params.WarmAccountAccessAmsterdam + params.Secp256k1VerifierGas
+
+// secp256k1ProofFrame returns a proof frame claiming that signer signed the
+// canonical signature hash, with a zero placeholder proof of the final length
+// for signProofFrame to fill in.
+func secp256k1ProofFrame(signer common.Address) types.Frame {
+	verifier := params.Secp256k1VerifierAddress
+	data := make([]byte, params.FrameTxClaimLength+65)
+	copy(data[common.HashLength-common.AddressLength:], signer[:])
+	return types.Frame{Mode: types.ModeProof, Target: &verifier, GasLimits: types.Limits{Execution: secp256k1ProofGas}, Value: new(uint256.Int), Data: data}
+}
+
+// signProofFrame fills a secp256k1 proof frame with key's signature of hash,
+// encoded v || r || s.
+func signProofFrame(t testing.TB, frame *types.Frame, hash common.Hash, key *ecdsa.PrivateKey) {
+	t.Helper()
+	sig, err := crypto.Sign(hash[:], key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof := frame.Data[params.FrameTxClaimLength:]
+	proof[0] = sig[64]
+	copy(proof[1:], sig[:64])
 }
 
 func runSimulation(t *testing.T, sender common.Address, frames []types.Frame, code map[common.Address][]byte) (*simResult, error) {
@@ -74,14 +102,23 @@ func runSimulationAlter(t *testing.T, sender common.Address, frames []types.Fram
 	if alter != nil {
 		alter(sdb)
 	}
-	signatures := types.SignatureList{{Scheme: types.FrameTxSchemeSecp256k1, Signature: make([]byte, 65)}}
+	// Codeless accounts approve through the default code, which needs the
+	// account's claim; the simulation takes protocol claims as verified, so
+	// the proofs stay unsigned placeholders.
+	var proofs []types.Frame
+	if len(sdb.GetCode(sender)) == 0 {
+		proofs = append(proofs, secp256k1ProofFrame(sender))
+	}
 	if len(frames) > 1 && frames[len(frames)-1].Flags == types.ApprovePayment {
 		payer := frames[len(frames)-1].ResolvedTarget(sender)
 		sdb.SetBalance(payer, uint256.NewInt(1e18), tracing.BalanceChangeUnspecified)
-		signatures = append(signatures, types.SignatureEntry{Scheme: types.FrameTxSchemeSecp256k1, Signer: payer.Bytes(), Signature: make([]byte, 65)})
+		if len(sdb.GetCode(payer)) == 0 {
+			proofs = append(proofs, secp256k1ProofFrame(payer))
+		}
 	}
-	tx := types.NewTx(&types.FrameTx{ChainID: uint256.MustFromBig(config.ChainID), NonceKeys: []uint256.Int{{}}, Sender: sender, Frames: frames, Signatures: signatures, Fees: types.Fees{MaxFeePerGas: uint256.NewInt(1), MaxPriorityFeePerGas: new(uint256.Int), MaxFeePerBlobGas: new(uint256.Int)}})
-	prefix, err := ClassifyPrefix(frames, sender, signatures)
+	frames = append(proofs, frames...)
+	tx := types.NewTx(&types.FrameTx{ChainID: uint256.MustFromBig(config.ChainID), Sender: sender, Frames: frames, Fees: types.Fees{MaxFee: uint256.NewInt(1_000_000), MaxPriorityFeePerGas: new(uint256.Int)}})
+	prefix, err := ClassifyPrefix(frames, sender)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,7 +128,7 @@ func runSimulationAlter(t *testing.T, sender common.Address, frames []types.Fram
 }
 
 func TestSimulationBannedOpcodes(t *testing.T) {
-	for _, op := range []vm.OpCode{vm.GASPRICE, vm.BLOCKHASH, vm.COINBASE, vm.TIMESTAMP, vm.NUMBER, vm.PREVRANDAO, vm.GASLIMIT, vm.BASEFEE, vm.BLOBBASEFEE, vm.SLOTNUM, vm.INVALID, vm.SELFDESTRUCT, vm.BALANCE, vm.SELFBALANCE, vm.CREATE, vm.CREATE2, vm.SSTORE, vm.GAS} {
+	for _, op := range []vm.OpCode{vm.GASPRICE, vm.BLOCKHASH, vm.COINBASE, vm.TIMESTAMP, vm.NUMBER, vm.PREVRANDAO, vm.GASLIMIT, vm.BASEFEE, vm.BLOBBASEFEE, vm.SLOTNUM, vm.INVALID, vm.SELFDESTRUCT, vm.SETSELFDELEGATE, vm.BALANCE, vm.SELFBALANCE, vm.CREATE, vm.CREATE2, vm.SSTORE, vm.GAS} {
 		t.Run(op.String(), func(t *testing.T) {
 			p := program.New()
 			for range 7 {
@@ -122,7 +159,7 @@ func TestSimulationStorageAndTargets(t *testing.T) {
 		{"delegate storage", program.New().DelegateCall(nil, simulationHelper, 0, 0, 0, 0).Op(vm.POP), load, nil, true, simulationHelper},
 		{"empty call", program.New().Call(nil, simulationHelper, 0, 0, 0, 0, 0).Op(vm.POP), nil, ErrTraceViolation, false, simulationHelper},
 		{"precompile", program.New().Call(nil, common.HexToAddress("0x04"), 0, 0, 0, 0, 0).Op(vm.POP), nil, nil, false, common.HexToAddress("0x04")},
-		{"delegated call", program.New().Call(nil, simulationHelper, 0, 0, 0, 0, 0).Op(vm.POP), types.AddressToDelegation(simulationSender), ErrTraceViolation, false, simulationHelper},
+		{"delegated call", program.New().Call(nil, simulationHelper, 0, 0, 0, 0, 0).Op(vm.POP), types.AddressToEIP7702Delegation(simulationSender), ErrTraceViolation, false, simulationHelper},
 		{"empty extcodesize", program.New().Push(simulationHelper).Op(vm.EXTCODESIZE, vm.POP), nil, ErrTraceViolation, false, simulationHelper},
 		{"contract extcodehash", program.New().Push(simulationHelper).Op(vm.EXTCODEHASH, vm.POP), []byte{byte(vm.STOP)}, nil, false, simulationHelper},
 		{"contract extcodecopy", program.New().Push(0).Push(0).Push(0).Push(simulationHelper).Op(vm.EXTCODECOPY), []byte{byte(vm.STOP)}, nil, false, simulationHelper},
@@ -140,47 +177,12 @@ func TestSimulationStorageAndTargets(t *testing.T) {
 				return
 			}
 			if tc.slot {
-				if _, ok := result.dependencies.slots[storageLocation{simulationSender, slot}]; !ok {
+				if _, ok := result.dependencies.slots[slot]; !ok {
 					t.Fatal("missing sender slot")
 				}
 			}
 			if tc.name != "sender storage" && result.dependencies.accounts[tc.target]&dependencyCode == 0 {
 				t.Fatal("missing helper code dependency")
-			}
-		})
-	}
-}
-
-// Storage of the canonical EIP-8130 Keystore is readable and tracked; other
-// code at its address is foreign storage.
-func TestSimulationKeystoreStorage(t *testing.T) {
-	slot := common.HexToHash("0x42")
-	load := program.New().Push(slot).Op(vm.SLOAD, vm.POP, vm.STOP).Bytes()
-	code := approveCode(program.New().Call(nil, params.KeystoreAddress, 0, 0, 0, 0, 0).Op(vm.POP), types.ApproveExecutionAndPayment)
-	defer func(hash common.Hash) { params.KeystoreCodeHash = hash }(params.KeystoreCodeHash)
-	for _, tc := range []struct {
-		name      string
-		canonical bool
-		want      error
-	}{
-		{"canonical", true, nil},
-		{"non-canonical", false, ErrTraceViolation},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			params.KeystoreCodeHash = common.Hash{}
-			if tc.canonical {
-				params.KeystoreCodeHash = crypto.Keccak256Hash(load)
-			}
-			codes := map[common.Address][]byte{simulationSender: code, params.KeystoreAddress: load}
-			result, err := runSimulation(t, simulationSender, []types.Frame{verifyFrame(types.ApproveExecutionAndPayment)}, codes)
-			if !errors.Is(err, tc.want) {
-				t.Fatalf("got %v, want %v", err, tc.want)
-			}
-			if err != nil {
-				return
-			}
-			if _, ok := result.dependencies.slots[storageLocation{params.KeystoreAddress, slot}]; !ok {
-				t.Fatal("missing keystore slot")
 			}
 		})
 	}
@@ -274,9 +276,8 @@ func TestSimulationAuthorIndependence(t *testing.T) {
 				pay.Target = &paymaster
 				frames = []types.Frame{verifyFrame(types.ApproveExecution), pay}
 			}
-			signatures := types.SignatureList{{Scheme: types.FrameTxSchemeArbitrary}}
-			tx := types.NewTx(&types.FrameTx{ChainID: uint256.MustFromBig(config.ChainID), NonceKeys: []uint256.Int{{}}, Sender: simulationSender, Frames: frames, Signatures: signatures, Fees: types.Fees{MaxFeePerGas: uint256.NewInt(10), MaxPriorityFeePerGas: uint256.NewInt(1), MaxFeePerBlobGas: new(uint256.Int)}})
-			prefix, err := ClassifyPrefix(frames, simulationSender, signatures)
+			tx := types.NewTx(&types.FrameTx{ChainID: uint256.MustFromBig(config.ChainID), Sender: simulationSender, Frames: frames, Fees: types.Fees{MaxFee: uint256.NewInt(10_000_000), MaxPriorityFeePerGas: uint256.NewInt(1)}})
+			prefix, err := ClassifyPrefix(frames, simulationSender)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -303,7 +304,7 @@ func TestSimulationAuthorIndependence(t *testing.T) {
 
 func TestSimulationDelegatedSender(t *testing.T) {
 	result, err := runSimulation(t, simulationSender, []types.Frame{verifyFrame(types.ApproveExecutionAndPayment)}, map[common.Address][]byte{
-		simulationSender: types.AddressToDelegation(simulationHelper), simulationHelper: approveCode(program.New(), types.ApproveExecutionAndPayment),
+		simulationSender: types.AddressToEIP7702Delegation(simulationHelper), simulationHelper: approveCode(program.New(), types.ApproveExecutionAndPayment),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -353,7 +354,7 @@ func TestSimulationDeploy(t *testing.T) {
 		{"existing sender", sender2, create2, runtime, nil, ErrTraceViolation, false},
 		{"wrong created address", simulationSender, create2, nil, nil, ErrTraceViolation, false},
 		// A shared factory's delegation can change with one authorization.
-		{"delegated factory", sender2, types.AddressToDelegation(delegate), nil, func(sdb *state.StateDB) {
+		{"delegated factory", sender2, types.AddressToEIP7702Delegation(delegate), nil, func(sdb *state.StateDB) {
 			sdb.SetCode(delegate, create2, tracing.CodeChangeUnspecified)
 		}, ErrTraceViolation, false},
 		// CREATE2 fails its precheck at the creator's maximum nonce.
@@ -382,59 +383,11 @@ func TestSimulationDeploy(t *testing.T) {
 			}
 			// The SSTORE's gas, and so the frame's outcome, depends on the
 			// slot's head value.
-			if _, ok := result.dependencies.slots[storageLocation{tc.sender, common.BigToHash(big.NewInt(7))}]; !ok {
+			if _, ok := result.dependencies.slots[common.BigToHash(big.NewInt(7))]; !ok {
 				t.Fatal("missing written sender slot")
 			}
 		})
 	}
-}
-
-// The canonical Keystore may initialize the sender's actors while creating it
-// in the deploy frame, but not write its storage in other frames.
-func TestSimulationKeystoreCreateAccount(t *testing.T) {
-	runtime := approveCode(program.New(), types.ApproveExecutionAndPayment)
-	initcode := program.New().ReturnViaCodeCopy(runtime).Bytes()
-	salt := common.HexToHash("0xab")
-	sender := crypto.CreateAddress2(params.KeystoreAddress, salt, crypto.Keccak256(initcode))
-	slot := common.HexToHash("0x42")
-	createAccount := program.New().Sstore(slot, 1).Create2(initcode, salt).Op(vm.POP).Bytes()
-	defer func(hash common.Hash) { params.KeystoreCodeHash = hash }(params.KeystoreCodeHash)
-	for _, tc := range []struct {
-		name      string
-		canonical bool
-		want      error
-	}{
-		{"canonical", true, nil},
-		{"non-canonical", false, ErrTraceViolation},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			params.KeystoreCodeHash = common.Hash{}
-			if tc.canonical {
-				params.KeystoreCodeHash = crypto.Keccak256Hash(createAccount)
-			}
-			keystore := params.KeystoreAddress
-			frames := []types.Frame{{Mode: types.ModeDefault, Target: &keystore, GasLimits: types.Limits{Execution: 50_000, State: 500_000}, Value: new(uint256.Int)}, verifyFrame(types.ApproveExecutionAndPayment)}
-			result, err := runSimulation(t, sender, frames, map[common.Address][]byte{keystore: createAccount})
-			if !errors.Is(err, tc.want) {
-				t.Fatalf("got %v, want %v", err, tc.want)
-			}
-			if err != nil {
-				return
-			}
-			if _, ok := result.dependencies.slots[storageLocation{keystore, slot}]; !ok {
-				t.Fatal("missing written keystore slot")
-			}
-		})
-	}
-	t.Run("verify frame write", func(t *testing.T) {
-		store := program.New().Sstore(slot, 1).Op(vm.STOP).Bytes()
-		params.KeystoreCodeHash = crypto.Keccak256Hash(store)
-		code := approveCode(program.New().Call(nil, params.KeystoreAddress, 0, 0, 0, 0, 0).Op(vm.POP), types.ApproveExecutionAndPayment)
-		_, err := runSimulation(t, simulationSender, []types.Frame{verifyFrame(types.ApproveExecutionAndPayment)}, map[common.Address][]byte{simulationSender: code, params.KeystoreAddress: store})
-		if !errors.Is(err, ErrTraceViolation) {
-			t.Fatalf("got %v, want %v", err, ErrTraceViolation)
-		}
-	})
 }
 
 func TestSimulationExpiry(t *testing.T) {
@@ -498,8 +451,8 @@ func TestSimulationPayerDependencies(t *testing.T) {
 			if result.payerBalance.Cmp(uint256.NewInt(1e18)) != 0 {
 				t.Fatalf("head payer balance %v, want %v", result.payerBalance, uint256.NewInt(1e18))
 			}
-			maxCost := new(uint256.Int).Mul(uint256.NewInt(tx.Gas()), uint256.MustFromBig(tx.GasFeeCap()))
-			wantBalance := new(uint256.Int).Sub(uint256.NewInt(1e18), maxCost)
+			// Prefix simulation escrows the whole fee budget.
+			wantBalance := new(uint256.Int).Sub(uint256.NewInt(1e18), tx.FrameMaxFee())
 			if sdb.GetBalance(payer).Cmp(wantBalance) != 0 {
 				t.Fatalf("simulation payer balance %v, want %v", sdb.GetBalance(payer), wantBalance)
 			}
@@ -523,4 +476,87 @@ func TestSimulationRequiredApproval(t *testing.T) {
 			t.Fatalf("got %v, want invalid execution", err)
 		}
 	}
+}
+
+// Storage of the canonical EIP-8130 Keystore is readable and tracked; other
+// code at its address is foreign storage.
+func TestSimulationKeystoreStorage(t *testing.T) {
+	slot := common.HexToHash("0x42")
+	load := program.New().Push(slot).Op(vm.SLOAD, vm.POP, vm.STOP).Bytes()
+	code := approveCode(program.New().Call(nil, params.KeystoreAddress, 0, 0, 0, 0, 0).Op(vm.POP), types.ApproveExecutionAndPayment)
+	defer func(hash common.Hash) { params.KeystoreCodeHash = hash }(params.KeystoreCodeHash)
+	for _, tc := range []struct {
+		name      string
+		canonical bool
+		want      error
+	}{
+		{"canonical", true, nil},
+		{"non-canonical", false, ErrTraceViolation},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			params.KeystoreCodeHash = common.Hash{}
+			if tc.canonical {
+				params.KeystoreCodeHash = crypto.Keccak256Hash(load)
+			}
+			codes := map[common.Address][]byte{simulationSender: code, params.KeystoreAddress: load}
+			result, err := runSimulation(t, simulationSender, []types.Frame{verifyFrame(types.ApproveExecutionAndPayment)}, codes)
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("got %v, want %v", err, tc.want)
+			}
+			if err != nil {
+				return
+			}
+			if _, ok := result.dependencies.keystoreSlots[slot]; !ok {
+				t.Fatal("missing keystore slot")
+			}
+		})
+	}
+}
+
+// The canonical Keystore may initialize the sender's actors while creating it
+// in the deploy frame, but not write its storage in other frames.
+func TestSimulationKeystoreCreateAccount(t *testing.T) {
+	runtime := approveCode(program.New(), types.ApproveExecutionAndPayment)
+	initcode := program.New().ReturnViaCodeCopy(runtime).Bytes()
+	salt := common.HexToHash("0xab")
+	sender := crypto.CreateAddress2(params.KeystoreAddress, salt, crypto.Keccak256(initcode))
+	slot := common.HexToHash("0x42")
+	createAccount := program.New().Sstore(slot, 1).Create2(initcode, salt).Op(vm.POP).Bytes()
+	defer func(hash common.Hash) { params.KeystoreCodeHash = hash }(params.KeystoreCodeHash)
+	for _, tc := range []struct {
+		name      string
+		canonical bool
+		want      error
+	}{
+		{"canonical", true, nil},
+		{"non-canonical", false, ErrTraceViolation},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			params.KeystoreCodeHash = common.Hash{}
+			if tc.canonical {
+				params.KeystoreCodeHash = crypto.Keccak256Hash(createAccount)
+			}
+			keystore := params.KeystoreAddress
+			frames := []types.Frame{{Mode: types.ModeDefault, Target: &keystore, GasLimits: types.Limits{Execution: 50_000, State: 500_000}, Value: new(uint256.Int)}, verifyFrame(types.ApproveExecutionAndPayment)}
+			result, err := runSimulation(t, sender, frames, map[common.Address][]byte{keystore: createAccount})
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("got %v, want %v", err, tc.want)
+			}
+			if err != nil {
+				return
+			}
+			if _, ok := result.dependencies.keystoreSlots[slot]; !ok {
+				t.Fatal("missing written keystore slot")
+			}
+		})
+	}
+	t.Run("verify frame write", func(t *testing.T) {
+		store := program.New().Sstore(slot, 1).Op(vm.STOP).Bytes()
+		params.KeystoreCodeHash = crypto.Keccak256Hash(store)
+		code := approveCode(program.New().Call(nil, params.KeystoreAddress, 0, 0, 0, 0, 0).Op(vm.POP), types.ApproveExecutionAndPayment)
+		_, err := runSimulation(t, simulationSender, []types.Frame{verifyFrame(types.ApproveExecutionAndPayment)}, map[common.Address][]byte{simulationSender: code, params.KeystoreAddress: store})
+		if !errors.Is(err, ErrTraceViolation) {
+			t.Fatalf("got %v, want %v", err, ErrTraceViolation)
+		}
+	})
 }

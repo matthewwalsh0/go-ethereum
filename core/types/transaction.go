@@ -39,7 +39,9 @@ var (
 	ErrGasFeeCapTooLow      = errors.New("fee cap less than base fee")
 	ErrUint256Overflow      = errors.New("bigint overflow, too large for uint256")
 	errShortTypedTx         = errors.New("typed transaction too short")
-	errInvalidYParity       = errors.New("'yParity' field must be 0 or 1")
+	errOversizedSigValue    = errors.New("transaction chain id or signature value exceeds 256 bits")
+	ErrInvalidYParity       = errors.New("'yParity' field must be 0 or 1")
+	errYParityOverflow      = errors.New("'yParity' field must fit in uint8")
 	errVYParityMismatch     = errors.New("'v' and 'yParity' fields do not match")
 	errVYParityMissing      = errors.New("missing 'yParity' or 'v' field in transaction")
 )
@@ -150,11 +152,14 @@ func (tx *Transaction) DecodeRLP(s *rlp.Stream) error {
 	case kind == rlp.List:
 		// It's a legacy transaction.
 		var inner LegacyTx
-		err := s.Decode(&inner)
-		if err == nil {
-			tx.setDecoded(&inner, rlp.ListSize(size))
+		if err := s.Decode(&inner); err != nil {
+			return err
 		}
-		return err
+		if err := validateDecoded(&inner); err != nil {
+			return err
+		}
+		tx.setDecoded(&inner, rlp.ListSize(size))
+		return nil
 	case kind == rlp.Byte:
 		return errShortTypedTx
 	default:
@@ -183,8 +188,10 @@ func (tx *Transaction) UnmarshalBinary(b []byte) error {
 	if len(b) > 0 && b[0] > 0x7f {
 		// It's a legacy transaction.
 		var data LegacyTx
-		err := rlp.DecodeBytes(b, &data)
-		if err != nil {
+		if err := rlp.DecodeBytes(b, &data); err != nil {
+			return err
+		}
+		if err := validateDecoded(&data); err != nil {
 			return err
 		}
 		tx.setDecoded(&data, uint64(len(b)))
@@ -219,8 +226,29 @@ func (tx *Transaction) decodeTyped(b []byte) (TxData, error) {
 	default:
 		return nil, ErrTxTypeNotSupported
 	}
-	err := inner.decode(b[1:])
-	return inner, err
+	if err := inner.decode(b[1:]); err != nil {
+		return nil, err
+	}
+	if err := validateDecoded(inner); err != nil {
+		return nil, err
+	}
+	return inner, nil
+}
+
+func validateDecoded(inner TxData) error {
+	if inner.txType() == FrameTxType {
+		// Frame transactions carry no ECDSA signature values, and their
+		// chain ID is a uint256 by construction.
+		return nil
+	}
+	v, r, s := inner.rawSignatureValues()
+	if v.BitLen() > 256 || r.BitLen() > 256 || s.BitLen() > 256 {
+		return errOversizedSigValue
+	}
+	if inner.txType() != LegacyTxType && inner.chainID().BitLen() > 256 {
+		return errOversizedSigValue
+	}
+	return nil
 }
 
 // setDecoded sets the inner transaction and size after decoding.
@@ -321,6 +349,12 @@ func (tx *Transaction) To() *common.Address {
 
 // Cost returns (gas * gasPrice) + (blobGas * blobGasPrice) + value.
 func (tx *Transaction) Cost() *big.Int {
+	// A frame transaction's fee is capped by its max_fee budget, which
+	// covers all of its gas, blob gas included. It transfers no top-level
+	// value.
+	if frametx, ok := tx.inner.(*FrameTx); ok {
+		return frametx.Fees.MaxFee.ToBig()
+	}
 	// Avoid allocating copies via tx.GasPrice()/tx.Value(); use inner values directly.
 	total := new(big.Int).SetUint64(tx.inner.gas())
 	total.Mul(total, tx.inner.gasPrice())
@@ -376,7 +410,7 @@ func (tx *Transaction) EffectiveGasTip(baseFee *big.Int) (*big.Int, error) {
 }
 
 // calcEffectiveGasTip calculates the effective gas tip of the transaction and
-// saves the result to dst.
+// saves the result to dst. On error, dst is undefined.
 func (tx *Transaction) calcEffectiveGasTip(dst *uint256.Int, baseFee *uint256.Int) error {
 	if baseFee == nil {
 		if dst.SetFromBig(tx.inner.gasTipCap()) {
@@ -384,15 +418,12 @@ func (tx *Transaction) calcEffectiveGasTip(dst *uint256.Int, baseFee *uint256.In
 		}
 		return nil
 	}
-
-	var err error
 	if dst.SetFromBig(tx.inner.gasFeeCap()) {
 		return ErrUint256Overflow
 	}
 	if dst.Cmp(baseFee) < 0 {
-		err = ErrGasFeeCapTooLow
+		return ErrGasFeeCapTooLow
 	}
-
 	dst.Sub(dst, baseFee)
 	gasTipCap := new(uint256.Int)
 	if gasTipCap.SetFromBig(tx.inner.gasTipCap()) {
@@ -401,7 +432,7 @@ func (tx *Transaction) calcEffectiveGasTip(dst *uint256.Int, baseFee *uint256.In
 	if gasTipCap.Cmp(dst) < 0 {
 		dst.Set(gasTipCap)
 	}
-	return err
+	return nil
 }
 
 // EffectiveGasTipValue returns the effective gasTip value for the given base fee,
@@ -444,7 +475,15 @@ func (tx *Transaction) EffectiveGasTipIntCmp(other *uint256.Int, baseFee *uint25
 		return tx.GasTipCapIntCmp(other.ToBig())
 	}
 	txTip := new(uint256.Int)
-	tx.calcEffectiveGasTip(txTip, baseFee)
+	if err := tx.calcEffectiveGasTip(txTip, baseFee); err != nil {
+		if err == ErrGasFeeCapTooLow {
+			// The fee cap is below the base fee: the effective tip is
+			// negative, below any uint256.
+			return -1
+		}
+		// fall back to big int comparison in case of error
+		return tx.EffectiveGasTipValue(baseFee.ToBig()).Cmp(other.ToBig())
+	}
 	return txTip.Cmp(other)
 }
 
@@ -463,9 +502,6 @@ func (tx *Transaction) BlobGas() uint64 {
 func (tx *Transaction) BlobGasFeeCap() *big.Int {
 	if blobtx, ok := tx.inner.(*BlobTx); ok {
 		return blobtx.BlobFeeCap.ToBig()
-	}
-	if frametx, ok := tx.inner.(*FrameTx); ok {
-		return frametx.Fees.MaxFeePerBlobGas.ToBig()
 	}
 	return nil
 }
@@ -561,16 +597,6 @@ func (tx *Transaction) Frames() []Frame {
 	return frametx.Frames
 }
 
-// FrameSignatures returns the signature entries of a frame transaction,
-// nil otherwise.
-func (tx *Transaction) FrameSignatures() SignatureList {
-	frametx, ok := tx.inner.(*FrameTx)
-	if !ok {
-		return nil
-	}
-	return frametx.Signatures
-}
-
 // FrameSender returns the explicit sender of a frame transaction, nil
 // otherwise.
 func (tx *Transaction) FrameSender() *common.Address {
@@ -582,14 +608,14 @@ func (tx *Transaction) FrameSender() *common.Address {
 	return &sender
 }
 
-// FrameNonceKeys returns the EIP-8250 nonce keys of a frame transaction, nil
-// otherwise. Nonce() returns the transaction's nonce sequence.
-func (tx *Transaction) FrameNonceKeys() []uint256.Int {
+// FrameMaxFee returns the max_fee budget of a frame transaction, nil
+// otherwise.
+func (tx *Transaction) FrameMaxFee() *uint256.Int {
 	frametx, ok := tx.inner.(*FrameTx)
 	if !ok {
 		return nil
 	}
-	return frametx.NonceKeys
+	return new(uint256.Int).Set(frametx.Fees.MaxFee)
 }
 
 // SetCodeAuthorities returns a list of unique authorities from the
@@ -635,10 +661,16 @@ func (tx *Transaction) Hash() common.Hash {
 	}
 
 	var h common.Hash
-	if tx.Type() == LegacyTxType {
-		h = rlpHash(tx.inner)
-	} else {
-		h = prefixedRlpHash(tx.Type(), tx.inner)
+	switch inner := tx.inner.(type) {
+	case *LegacyTx:
+		h = rlpHash(inner)
+	case *FrameTx:
+		// The identifying hash of a frame transaction binds its canonical
+		// signature hash to the digests of its proofs (EIP-8141); the
+		// transaction trie still stores the typed encoding.
+		h = inner.hash()
+	default:
+		h = prefixedRlpHash(tx.Type(), inner)
 	}
 	tx.hash.Store(&h)
 	return h

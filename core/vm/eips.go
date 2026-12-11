@@ -18,11 +18,10 @@ package vm
 
 import (
 	"fmt"
-	"math"
 	"sort"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/core/tracing"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/params"
 )
 
@@ -38,7 +37,6 @@ var activators = map[int]func(*JumpTable){
 	1884: enable1884,
 	1344: enable1344,
 	1153: enable1153,
-	4762: enable4762,
 	7702: enable7702,
 	7939: enable7939,
 	8024: enable8024,
@@ -359,209 +357,6 @@ func enable8024(jt *JumpTable) {
 	}
 }
 
-func opExtCodeCopyEIP4762(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
-	var (
-		stack                            = scope.Stack
-		a, memOffset, codeOffset, length = stack.pop4()
-	)
-	uint64CodeOffset, overflow := codeOffset.Uint64WithOverflow()
-	if overflow {
-		uint64CodeOffset = math.MaxUint64
-	}
-	addr := common.Address(a.Bytes20())
-	code := evm.StateDB.GetCode(addr)
-	paddedCodeCopy, copyOffset, nonPaddedCopyLength := getDataAndAdjustedBounds(code, uint64CodeOffset, length.Uint64())
-	consumed, wanted := evm.AccessEvents.CodeChunksRangeGas(addr, copyOffset, nonPaddedCopyLength, uint64(len(code)), false, scope.Contract.Gas.ExecutionGas)
-	scope.Contract.chargeExecution(consumed, evm.Config.Tracer, tracing.GasChangeUnspecified)
-	if consumed < wanted {
-		return nil, ErrOutOfGas
-	}
-	scope.Memory.Set(memOffset.Uint64(), length.Uint64(), paddedCodeCopy)
-
-	return nil, nil
-}
-
-// opPush1EIP4762 handles the special case of PUSH1 opcode for EIP-4762, which
-// need not worry about the adjusted bound logic when adding the PUSHDATA to
-// the list of access events.
-func opPush1EIP4762(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
-	var (
-		codeLen = uint64(len(scope.Contract.Code))
-		elem    = scope.Stack.get()
-	)
-	*pc += 1
-	if *pc < codeLen {
-		elem.SetUint64(uint64(scope.Contract.Code[*pc]))
-
-		if !scope.Contract.IsDeployment && !scope.Contract.IsSystemCall && *pc%31 == 0 {
-			// touch next chunk if PUSH1 is at the boundary. if so, *pc has
-			// advanced past this boundary.
-			contractAddr := scope.Contract.Address()
-			consumed, wanted := evm.AccessEvents.CodeChunksRangeGas(contractAddr, *pc+1, uint64(1), uint64(len(scope.Contract.Code)), false, scope.Contract.Gas.ExecutionGas)
-			scope.Contract.chargeExecution(wanted, evm.Config.Tracer, tracing.GasChangeUnspecified)
-			if consumed < wanted {
-				return nil, ErrOutOfGas
-			}
-		}
-	} else {
-		elem.Clear()
-	}
-	return nil, nil
-}
-
-func makePushEIP4762(size uint64, pushByteSize int) executionFunc {
-	return func(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
-		var (
-			codeLen = len(scope.Contract.Code)
-			start   = min(codeLen, int(*pc+1))
-			end     = min(codeLen, start+pushByteSize)
-		)
-		scope.Stack.get().SetBytes(
-			common.RightPadBytes(
-				scope.Contract.Code[start:end],
-				pushByteSize,
-			))
-
-		if !scope.Contract.IsDeployment && !scope.Contract.IsSystemCall {
-			contractAddr := scope.Contract.Address()
-			consumed, wanted := evm.AccessEvents.CodeChunksRangeGas(contractAddr, uint64(start), uint64(pushByteSize), uint64(len(scope.Contract.Code)), false, scope.Contract.Gas.ExecutionGas)
-			scope.Contract.chargeExecution(consumed, evm.Config.Tracer, tracing.GasChangeUnspecified)
-			if consumed < wanted {
-				return nil, ErrOutOfGas
-			}
-		}
-
-		*pc += size
-		return nil, nil
-	}
-}
-
-func enable4762(jt *JumpTable) {
-	jt[SSTORE] = &operation{
-		dynamicGas: gasSStore4762,
-		execute:    opSstore,
-		minStack:   minStack(2, 0),
-		maxStack:   maxStack(2, 0),
-	}
-	jt[SLOAD] = &operation{
-		dynamicGas: gasSLoad4762,
-		execute:    opSload,
-		minStack:   minStack(1, 1),
-		maxStack:   maxStack(1, 1),
-	}
-
-	jt[BALANCE] = &operation{
-		execute:    opBalance,
-		dynamicGas: gasBalance4762,
-		minStack:   minStack(1, 1),
-		maxStack:   maxStack(1, 1),
-	}
-
-	jt[EXTCODESIZE] = &operation{
-		execute:    opExtCodeSize,
-		dynamicGas: gasExtCodeSize4762,
-		minStack:   minStack(1, 1),
-		maxStack:   maxStack(1, 1),
-	}
-
-	jt[EXTCODEHASH] = &operation{
-		execute:    opExtCodeHash,
-		dynamicGas: gasExtCodeHash4762,
-		minStack:   minStack(1, 1),
-		maxStack:   maxStack(1, 1),
-	}
-
-	jt[EXTCODECOPY] = &operation{
-		execute:    opExtCodeCopyEIP4762,
-		dynamicGas: gasExtCodeCopyEIP4762,
-		minStack:   minStack(4, 0),
-		maxStack:   maxStack(4, 0),
-		memorySize: memoryExtCodeCopy,
-	}
-
-	jt[CODECOPY] = &operation{
-		execute:     opCodeCopy,
-		constantGas: GasFastestStep,
-		dynamicGas:  gasCodeCopyEip4762,
-		minStack:    minStack(3, 0),
-		maxStack:    maxStack(3, 0),
-		memorySize:  memoryCodeCopy,
-	}
-
-	jt[SELFDESTRUCT] = &operation{
-		execute:     opSelfdestruct6780,
-		dynamicGas:  gasSelfdestructEIP4762,
-		constantGas: params.SelfdestructGasEIP150,
-		minStack:    minStack(1, 0),
-		maxStack:    maxStack(1, 0),
-	}
-
-	jt[CREATE] = &operation{
-		execute:     opCreate,
-		constantGas: params.CreateNGasEip4762,
-		dynamicGas:  gasCreateEip3860,
-		minStack:    minStack(3, 1),
-		maxStack:    maxStack(3, 1),
-		memorySize:  memoryCreate,
-	}
-
-	jt[CREATE2] = &operation{
-		execute:     opCreate2,
-		constantGas: params.CreateNGasEip4762,
-		dynamicGas:  gasCreate2Eip3860,
-		minStack:    minStack(4, 1),
-		maxStack:    maxStack(4, 1),
-		memorySize:  memoryCreate2,
-	}
-
-	jt[CALL] = &operation{
-		execute:    opCall,
-		dynamicGas: gasCallEIP4762,
-		minStack:   minStack(7, 1),
-		maxStack:   maxStack(7, 1),
-		memorySize: memoryCall,
-	}
-
-	jt[CALLCODE] = &operation{
-		execute:    opCallCode,
-		dynamicGas: gasCallCodeEIP4762,
-		minStack:   minStack(7, 1),
-		maxStack:   maxStack(7, 1),
-		memorySize: memoryCall,
-	}
-
-	jt[STATICCALL] = &operation{
-		execute:    opStaticCall,
-		dynamicGas: gasStaticCallEIP4762,
-		minStack:   minStack(6, 1),
-		maxStack:   maxStack(6, 1),
-		memorySize: memoryStaticCall,
-	}
-
-	jt[DELEGATECALL] = &operation{
-		execute:    opDelegateCall,
-		dynamicGas: gasDelegateCallEIP4762,
-		minStack:   minStack(6, 1),
-		maxStack:   maxStack(6, 1),
-		memorySize: memoryDelegateCall,
-	}
-
-	jt[PUSH1] = &operation{
-		execute:     opPush1EIP4762,
-		constantGas: GasFastestStep,
-		minStack:    minStack(0, 1),
-		maxStack:    maxStack(0, 1),
-	}
-	for i := 1; i < 32; i++ {
-		jt[PUSH1+OpCode(i)] = &operation{
-			execute:     makePushEIP4762(uint64(i+1), i+1),
-			constantGas: GasFastestStep,
-			minStack:    minStack(0, 1),
-			maxStack:    maxStack(0, 1),
-		}
-	}
-}
-
 // enable7702 the EIP-7702 changes to support delegation designators.
 func enable7702(jt *JumpTable) {
 	jt[CALL].dynamicGas = gasCallEIP7702
@@ -650,64 +445,67 @@ func enable8141(jt *JumpTable) {
 		minStack:    minStack(2, 1),
 		maxStack:    maxStack(2, 1),
 	}
-	jt[SIGPARAM] = &operation{
-		execute:     opSigParam,
-		constantGas: GasQuickStep,
-		minStack:    minStack(2, 1),
-		maxStack:    maxStack(2, 1),
-	}
-	jt[SIGDATACOPY] = &operation{
-		execute:     opSigDataCopy,
+	jt[HASCLAIM] = &operation{
+		execute:     opHasClaim,
 		constantGas: GasFastestStep,
-		dynamicGas:  gasFrameDataCopy,
-		minStack:    minStack(4, 0),
-		maxStack:    maxStack(4, 0),
-		memorySize:  memoryFrameDataCopy,
+		minStack:    minStack(3, 1),
+		maxStack:    maxStack(3, 1),
 	}
 }
 
-// enable7851 enables the EIP-7851 SETSELFDELEGATE instruction.
+// opSetSelfDelegate records an EIP-7851 delegation of the current account,
+// written once the top-level frame ends. It pops the delegate and pushes
+// nothing; every failure halts.
+func opSetSelfDelegate(pc *uint64, evm *EVM, scope *ScopeContext) ([]byte, error) {
+	if evm.readOnly {
+		return nil, ErrWriteProtection
+	}
+	delegateWord := scope.Stack.pop()
+	delegate := common.Address(delegateWord.Bytes20())
+
+	// The account's stored code must be a delegation. Under DELEGATECALL the
+	// running code belongs to someone else, so don't look at that.
+	addr := scope.Contract.Address()
+	if _, ok := types.ParseDelegation(evm.StateDB.GetCode(addr)); !ok {
+		return nil, ErrSelfDelegateNoDelegation
+	}
+	if !evm.ValidSelfDelegate(delegate) {
+		return nil, ErrSelfDelegateInvalidDelegate
+	}
+	evm.StateDB.SetPendingDelegation(addr, delegate)
+	return nil, nil
+}
+
+// ValidSelfDelegate reports whether delegate may be named by an EIP-7851
+// ECDSA-disabled delegation. The key is gone once the indicator is written,
+// so a delegate that has no code to run, or can still lose it, would lock the
+// account: the zero address, a precompile or protocol verifier (claim-only,
+// evm.precompile covers both), an account without code or with a delegation
+// indicator, and a contract created in this transaction are all refused.
+//
+// The delegate's code is read before anything else, so the account is in the
+// block access list whichever check refuses it.
+func (evm *EVM) ValidSelfDelegate(delegate common.Address) bool {
+	code := evm.StateDB.GetCode(delegate)
+	if len(code) == 0 || delegate == (common.Address{}) || evm.StateDB.IsNewContract(delegate) {
+		return false
+	}
+	if _, ok := evm.precompile(delegate); ok {
+		return false
+	}
+	_, delegated := types.ParseDelegation(code)
+	return !delegated
+}
+
+// enable7851 enables the SETSELFDELEGATE opcode as specified in EIP-7851. The
+// instruction accesses its delegate: the warm access is part of the constant
+// cost, the cold surcharge is dynamic.
 func enable7851(jt *JumpTable) {
 	jt[SETSELFDELEGATE] = &operation{
 		execute:     opSetSelfDelegate,
-		constantGas: params.SetSelfDelegateGas,
-		minStack:    minStack(1, 1),
-		maxStack:    maxStack(1, 1),
-	}
-}
-
-// enable8298 enables the EIP-8298 SETCODEFROM instruction.
-func enable8298(jt *JumpTable) {
-	jt[SETCODEFROM] = &operation{
-		execute:    opSetCodeFrom,
-		dynamicGas: gasSetCodeFrom,
-		minStack:   minStack(1, 1),
-		maxStack:   maxStack(1, 1),
-	}
-}
-
-// enable7906 enables transaction assertions within POST_TX frames.
-func enable7906(jt *JumpTable) {
-	jt[TXTRACE] = &operation{
-		execute:     opTxTrace,
-		constantGas: params.WarmAccountAccessAmsterdam,
-		minStack:    minStack(2, 1),
-		maxStack:    maxStack(2, 1),
-	}
-	jt[TXDIFF] = &operation{
-		execute:    opTxDiff,
-		dynamicGas: gasTxDiff,
-		minStack:   minStack(3, 1),
-		maxStack:   maxStack(3, 1),
-	}
-	jt[EVENTDATACOPY] = &operation{
-		execute:     opEventDataCopy,
-		constantGas: GasFastestStep,
-		dynamicGas:  memoryCopierGas(3),
-		minStack:    minStack(4, 0),
-		maxStack:    maxStack(4, 0),
-		memorySize: func(stack *Stack) (uint64, bool) {
-			return calcMemSize64(stack.back(1), stack.back(3))
-		},
+		constantGas: params.SetSelfDelegateGas + params.WarmStorageReadCostEIP2929,
+		dynamicGas:  gasEip8038AccountCheck,
+		minStack:    minStack(1, 0),
+		maxStack:    maxStack(1, 0),
 	}
 }

@@ -105,11 +105,8 @@ func ValidateTransaction(tx *types.Transaction, head *types.Header, signer types
 			return err
 		}
 	}
-	if rules.IsOsaka && !rules.IsAmsterdam && tx.Gas() > params.MaxTxGas {
-		return fmt.Errorf("%w (cap: %d, tx: %d)", core.ErrGasLimitTooHigh, params.MaxTxGas, tx.Gas())
-	}
-	if rules.IsAmsterdam && tx.Gas() > params.MaxTxTotalGas {
-		return fmt.Errorf("%w (cap: %d, tx: %d)", core.ErrGasLimitTooHigh, params.MaxTxTotalGas, tx.Gas())
+	if err := core.CheckGasLimitCap(tx.Gas(), rules); err != nil {
+		return err
 	}
 	// Transactions can't be negative. This may never happen using RLP decoded
 	// transactions but may occur for transactions created using the RPC.
@@ -127,8 +124,10 @@ func ValidateTransaction(tx *types.Transaction, head *types.Header, signer types
 	if tx.GasTipCap().BitLen() > 256 {
 		return core.ErrTipVeryHigh
 	}
-	// Ensure gasFeeCap is greater than or equal to gasTipCap
-	if tx.GasFeeCapIntCmp(tx.GasTipCap()) < 0 {
+	// Ensure gasFeeCap is greater than or equal to gasTipCap. A frame
+	// transaction caps its total fee instead: its tip may exceed the
+	// per-gas view of that budget.
+	if tx.Type() != types.FrameTxType && tx.GasFeeCapIntCmp(tx.GasTipCap()) < 0 {
 		return core.ErrTipAboveFeeCap
 	}
 	// Make sure the transaction is signed properly
@@ -146,35 +145,14 @@ func ValidateTransaction(tx *types.Transaction, head *types.Header, signer types
 		return core.ErrInsufficientFunds
 	}
 	// Ensure the transaction has more gas than the bare minimum needed to cover
-	// the transaction metadata
-	var intrGas uint64
+	// the transaction metadata.
 	if tx.Type() == types.FrameTxType {
-		intrGas, err = core.FrameTxIntrinsicGas(tx.Frames(), tx.FrameSignatures(), from, tx.FrameNonceKeys(), tx.Nonce())
+		_, _, err = core.CheckFrameTxIntrinsicGas(tx.Frames(), from, tx.Gas(), rules)
 	} else {
-		intrGas, err = core.IntrinsicGas(tx.Data(), tx.AccessList(), tx.SetCodeAuthorizations(), from, tx.To(), value, rules)
+		_, _, err = core.CheckIntrinsicGas(tx.Data(), tx.AccessList(), tx.SetCodeAuthorizations(), from, tx.To(), value, tx.Gas(), rules, false)
 	}
 	if err != nil {
 		return err
-	}
-	if tx.Gas() < intrGas {
-		return fmt.Errorf("%w: gas %v, minimum needed %v", core.ErrIntrinsicGas, tx.Gas(), intrGas)
-	}
-	// Ensure the transaction can cover floor data gas.
-	if rules.IsPrague {
-		floorDataGas, err := core.FloorDataGas(rules, from, tx.To(), value, tx.Data(), tx.AccessList())
-		if err != nil {
-			return err
-		}
-		// Make sure the transaction has sufficient gas allowance to
-		// pay the floor cost.
-		if tx.Gas() < floorDataGas {
-			return fmt.Errorf("%w: gas %v, minimum needed %v", core.ErrFloorDataGas, tx.Gas(), floorDataGas)
-		}
-		// In Amsterdam, the transaction gas limit is allowed to exceed
-		// params.MaxTxGas, but the calldata floor cost is capped by it.
-		if rules.IsAmsterdam && max(intrGas, floorDataGas) > params.MaxTxGas {
-			return fmt.Errorf("%w: intrinsic cost %v, floor: %v", core.ErrFloorDataGas, intrGas, floorDataGas)
-		}
 	}
 	// Ensure the gasprice is high enough to cover the requirement of the calling pool
 	if tx.GasTipCapIntCmp(opts.MinTip) < 0 {
@@ -184,8 +162,8 @@ func ValidateTransaction(tx *types.Transaction, head *types.Header, signer types
 		return validateBlobSidecar(tx, head, opts)
 	}
 	if tx.Type() == types.SetCodeTxType {
-		if len(tx.SetCodeAuthorizations()) == 0 {
-			return errors.New("set code tx must have at least one authorization tuple")
+		if err := core.CheckSetCodeTx(tx.To(), tx.SetCodeAuthorizations()); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -202,7 +180,14 @@ func validateBlobSidecar(tx *types.Transaction, head *types.Header, opts *Valida
 	if sidecar == nil {
 		return errors.New("missing sidecar in blob transaction")
 	}
+	// Reject a blob transaction without any blob versioned hashes. It carries no
+	// data at all, and all the consistency checks below would pass vacuously.
+	// Note the blobs themselves are not checked here, they are not relayed on
+	// eth/72 and only the commitments are guaranteed to be present.
 	hashes := tx.BlobHashes()
+	if len(hashes) == 0 {
+		return errors.New("blobless blob transaction")
+	}
 	if err := sidecar.ValidateBlobCommitmentHashes(hashes); err != nil {
 		return err
 	}
@@ -257,10 +242,18 @@ func validateCellsOsaka(sidecar *types.BlobTxCellSidecar) error {
 	return nil
 }
 
+// IsEOA reports whether addr may send transactions (EIP-3607). It must hold no
+// code, or only an EIP-7702 delegation. An EIP-7851 delegation has disabled
+// the account's ECDSA key.
+func IsEOA(statedb *state.StateDB, addr common.Address) bool {
+	code := statedb.GetCode(addr)
+	return len(code) == 0 || types.IsEIP7702Delegation(code)
+}
+
 // ValidationOptionsWithState define certain differences between stateful transaction
 // validation across the different pools without having to duplicate those checks.
 type ValidationOptionsWithState struct {
-	State *state.StateDB // State database to check nonces and balances against
+	State *state.StateDB // State database to check nonces, balances and sender code against
 
 	// FirstNonceGap is an optional callback to retrieve the first nonce gap in
 	// the list of pooled transactions of a specific account. If this method is
@@ -283,7 +276,8 @@ type ValidationOptionsWithState struct {
 }
 
 // ValidateTransactionWithState is a helper method to check whether a transaction
-// is valid according to the pool's internal state checks (balance, nonce, gaps).
+// is valid according to the pool's internal state checks (balance, nonce, gaps,
+// sender code).
 //
 // This check is public to allow different transaction pools to check the stateful
 // rules without duplicating code and running the risk of missed updates.
@@ -293,16 +287,6 @@ func ValidateTransactionWithState(tx *types.Transaction, signer types.Signer, op
 	if err != nil {
 		log.Error("Transaction sender recovery failed", "err", err)
 		return err
-	}
-	if tx.Type() != types.FrameTxType {
-		code := opts.State.GetCode(from)
-		if types.IsECDSADisabledDelegation(code) {
-			return fmt.Errorf("%w: address %v", core.ErrSenderECDSADisabled, from.Hex())
-		}
-		// EIP-3607, e.g. for an EOA that adopted regular code with EIP-8298 SETCODEFROM.
-		if _, delegated := types.ParseDelegation(code); len(code) > 0 && !delegated {
-			return fmt.Errorf("%w: address %v, len(code): %d", core.ErrSenderNoEOA, from.Hex(), len(code))
-		}
 	}
 	next := opts.State.GetNonce(from)
 	if next > tx.Nonce() {
@@ -314,6 +298,10 @@ func ValidateTransactionWithState(tx *types.Transaction, signer types.Signer, op
 		if gap := opts.FirstNonceGap(from); gap < tx.Nonce() {
 			return fmt.Errorf("%w: tx nonce %v, gapped nonce %v", core.ErrNonceTooHigh, tx.Nonce(), gap)
 		}
+	}
+	// Ensure the sender holds no code, other than an EIP-7702 delegation
+	if !IsEOA(opts.State, from) {
+		return fmt.Errorf("%w: address %v", core.ErrSenderNoEOA, from)
 	}
 	// Ensure the transactor has enough funds to cover the transaction costs
 	var (

@@ -99,7 +99,7 @@ func TestFetcherThrottlesExecutedRejections(t *testing.T) {
 			// simulation while the winner takes the payer's capacity.
 			entered, release := make(chan struct{}), make(chan struct{})
 			var statesOpened atomic.Int32
-			chain.setHook(func(*types.Header) {
+			chain.setHook(func(common.Hash) {
 				if statesOpened.Add(1) == 1 {
 					close(entered)
 					<-release

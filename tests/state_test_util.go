@@ -128,11 +128,11 @@ type stTransaction struct {
 	BlobGasFeeCap        *big.Int            `json:"maxFeePerBlobGas,omitempty"`
 	AuthorizationList    []*stAuthorization  `json:"authorizationList,omitempty"`
 
-	// Frame transaction fields (EIP-8141, EIP-8250).
-	ChainID    *big.Int           `json:"chainId,omitempty"`
-	NonceKeys  []*big.Int         `json:"nonceKeys,omitempty"`
-	Frames     []stFrame          `json:"frames,omitempty"`
-	Signatures []stFrameSignature `json:"signatures,omitempty"`
+	// Frame transaction fields (EIP-8141).
+	ChainID   *big.Int   `json:"chainId,omitempty"`
+	MaxFee    *big.Int   `json:"maxFee,omitempty"`
+	NonceKeys []*big.Int `json:"nonceKeys,omitempty"`
+	Frames    []stFrame  `json:"frames,omitempty"`
 }
 
 type stTransactionMarshaling struct {
@@ -144,6 +144,7 @@ type stTransactionMarshaling struct {
 	PrivateKey           hexutil.Bytes
 	BlobGasFeeCap        *stBig
 	ChainID              *math.HexOrDecimal256
+	MaxFee               *stBig
 	NonceKeys            []*stBig
 }
 
@@ -206,14 +207,6 @@ func stUint64(v *math.HexOrDecimal256, name string) (uint64, error) {
 		return 0, fmt.Errorf("%s exceeds 64 bits", name)
 	}
 	return b.Uint64(), nil
-}
-
-// stFrameSignature is a signature entry of an EIP-8141 frame transaction.
-type stFrameSignature struct {
-	Scheme    math.HexOrDecimal64 `json:"scheme"`
-	Signer    hexutil.Bytes       `json:"signer"`
-	Msg       hexutil.Bytes       `json:"msg"`
-	Signature hexutil.Bytes       `json:"signature"`
 }
 
 //go:generate go run github.com/fjl/gencodec -type stAuthorization -field-override stAuthorizationMarshaling -out gen_stauthorization.go
@@ -358,7 +351,11 @@ func (t *StateTest) RunNoVerify(subtest StateSubtest, vmconfig vm.Config, snapsh
 	// block context below.
 	isMerge := config.IsLondon(new(big.Int)) && t.json.Env.Random != nil
 	rules := config.Rules(block.Number(), isMerge, block.Time())
-	st = MakePreState(rawdb.NewMemoryDatabase(), t.json.Pre, snapshotter, scheme)
+	pbt := config.IsPBT(block.Number(), block.Time())
+	if pbt {
+		scheme = rawdb.PathScheme
+	}
+	st = makePreState(rawdb.NewMemoryDatabase(), t.json.Pre, snapshotter, scheme, pbt)
 
 	var baseFee *big.Int
 	if config.IsLondon(new(big.Int)) {
@@ -430,9 +427,7 @@ func (t *StateTest) RunNoVerify(subtest StateSubtest, vmconfig vm.Config, snapsh
 	vmRet, err := core.ApplyMessage(evm, msg, core.NewGasPool(block.GasLimit()))
 	if err != nil {
 		st.StateDB.RevertToSnapshot(snapshot)
-		if tracer := evm.Config.Tracer; tracer != nil && tracer.OnTxEnd != nil {
-			evm.Config.Tracer.OnTxEnd(nil, err)
-		}
+		evm.Config.Tracer.EmitTxEnd(nil, nil, err)
 		return st, common.Hash{}, 0, err
 	}
 	// Add 0-value mining reward. This only makes a difference in the cases
@@ -444,9 +439,8 @@ func (t *StateTest) RunNoVerify(subtest StateSubtest, vmconfig vm.Config, snapsh
 
 	// Commit state mutations into database.
 	root, _ = st.StateDB.Commit(rules, block.NumberU64())
-	if tracer := evm.Config.Tracer; tracer != nil && tracer.OnTxEnd != nil {
-		receipt := &types.Receipt{GasUsed: vmRet.UsedGas}
-		tracer.OnTxEnd(receipt, nil)
+	if tracer := evm.Config.Tracer; tracer.HasTxEndHook() {
+		tracer.EmitTxEnd(&types.Receipt{GasUsed: vmRet.UsedGas}, vmRet.GasUsage, nil)
 	}
 	return st, root, vmRet.UsedGas, nil
 }
@@ -523,11 +517,7 @@ func (tx *stTransaction) toMessage(ps stPostState, baseFee *big.Int, signer type
 		if err != nil {
 			return nil, err
 		}
-		feeCap, err := toU256(tx.MaxFeePerGas)
-		if err != nil {
-			return nil, err
-		}
-		blobFeeCap, err := toU256(tx.BlobGasFeeCap)
+		maxFee, err := toU256(tx.MaxFee)
 		if err != nil {
 			return nil, err
 		}
@@ -553,39 +543,25 @@ func (tx *stTransaction) toMessage(ps stPostState, baseFee *big.Int, signer type
 				Data:      frame.Data,
 			}
 		}
-		signatures := make(types.SignatureList, len(tx.Signatures))
-		for i, sig := range tx.Signatures {
-			signatures[i] = types.SignatureEntry{
-				Scheme:    uint64(sig.Scheme),
-				Signer:    sig.Signer,
-				Msg:       sig.Msg,
-				Signature: sig.Signature,
+		nonceKeys := make([]*uint256.Int, len(tx.NonceKeys))
+		for i, key := range tx.NonceKeys {
+			if nonceKeys[i], err = toU256(key); err != nil {
+				return nil, fmt.Errorf("nonce key %d: %v", i, err)
 			}
 		}
 		blobHashes := tx.BlobVersionedHashes
 		if blobHashes == nil {
 			blobHashes = []common.Hash{}
 		}
-		if tx.NonceKeys == nil {
-			return nil, errors.New("frame transaction without nonce keys")
-		}
-		nonceKeys := make([]uint256.Int, len(tx.NonceKeys))
-		for i, key := range tx.NonceKeys {
-			if key == nil || key.Sign() < 0 || nonceKeys[i].SetFromBig(key) {
-				return nil, fmt.Errorf("nonce key %d exceeds 256 bits", i)
-			}
-		}
 		ftx := &types.FrameTx{
-			ChainID:    chainID,
-			NonceKeys:  nonceKeys,
-			NonceSeq:   nonce,
-			Sender:     from,
-			Frames:     frames,
-			Signatures: signatures,
+			ChainID:   chainID,
+			NonceKeys: nonceKeys,
+			Nonce:     nonce,
+			Sender:    from,
+			Frames:    frames,
 			Fees: types.Fees{
+				MaxFee:               maxFee,
 				MaxPriorityFeePerGas: tip,
-				MaxFeePerGas:         feeCap,
-				MaxFeePerBlobGas:     blobFeeCap,
 			},
 			BlobVersionedHashes: blobHashes,
 		}
@@ -704,7 +680,11 @@ type StateTestState struct {
 
 // MakePreState creates a state containing the given allocation.
 func MakePreState(db ethdb.Database, accounts types.GenesisAlloc, snapshotter bool, scheme string) StateTestState {
-	tconf := &triedb.Config{Preimages: true}
+	return makePreState(db, accounts, snapshotter, scheme, false)
+}
+
+func makePreState(db ethdb.Database, accounts types.GenesisAlloc, snapshotter bool, scheme string, pbt bool) StateTestState {
+	tconf := &triedb.Config{Preimages: true, IsPBT: pbt}
 	if scheme == rawdb.HashScheme {
 		tconf.HashDB = hashdb.Defaults
 	} else {
@@ -712,7 +692,11 @@ func MakePreState(db ethdb.Database, accounts types.GenesisAlloc, snapshotter bo
 	}
 	triedb := triedb.NewDatabase(db, tconf)
 	sdb := state.NewDatabase(triedb, nil)
-	statedb, _ := state.New(types.EmptyRootHash, sdb)
+	root := types.EmptyRootHash
+	if pbt {
+		root = types.EmptyBinaryHash
+	}
+	statedb, _ := state.New(root, sdb)
 	for addr, a := range accounts {
 		statedb.SetCode(addr, a.Code, tracing.CodeChangeUnspecified)
 		statedb.SetNonce(addr, a.Nonce, tracing.NonceChangeUnspecified)
@@ -723,7 +707,7 @@ func MakePreState(db ethdb.Database, accounts types.GenesisAlloc, snapshotter bo
 	}
 	// Commit and re-open to start with a clean state.
 	// Materialising the alloc is not a fork-governed state transition.
-	root, _ := statedb.Commit(params.Rules{}, 0)
+	root, _ = statedb.Commit(params.Rules{}, 0)
 
 	// If snapshot is requested, initialize the snapshotter and use it in state.
 	var snaps *snapshot.Tree
@@ -736,7 +720,9 @@ func MakePreState(db ethdb.Database, accounts types.GenesisAlloc, snapshotter bo
 		}
 		snaps, _ = snapshot.New(snapconfig, db, triedb, root)
 	}
-	sdb = state.NewMPTDatabase(triedb, nil).WithSnapshot(snaps)
+	if !pbt {
+		sdb = state.NewMPTDatabase(triedb, nil).WithSnapshot(snaps)
+	}
 	statedb, _ = state.New(root, sdb)
 	return StateTestState{statedb, triedb, snaps}
 }

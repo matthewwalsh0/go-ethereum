@@ -53,7 +53,7 @@ type testBlockChain struct {
 	head   *types.Header
 	states map[common.Hash]*state.StateDB
 	blocks map[common.Hash]*types.Block
-	hook   func(*types.Header)
+	hook   func(common.Hash)
 }
 
 func (c *testBlockChain) Config() *params.ChainConfig { return c.config }
@@ -70,23 +70,23 @@ func (c *testBlockChain) GetBlock(hash common.Hash, number uint64) *types.Block 
 	}
 	return nil
 }
-func (c *testBlockChain) StateAt(head *types.Header) (*state.StateDB, error) {
+func (c *testBlockChain) StateAt(root common.Hash, number *big.Int, time uint64) (*state.StateDB, error) {
 	c.lock.Lock()
 	var statedb *state.StateDB
-	if template := c.states[head.Root]; template != nil {
+	if template := c.states[root]; template != nil {
 		statedb = template.Copy()
 	}
 	hook := c.hook
 	c.lock.Unlock()
 	if hook != nil {
-		hook(head)
+		hook(root)
 	}
 	if statedb == nil {
-		return nil, fmt.Errorf("missing state %v", head.Root)
+		return nil, fmt.Errorf("missing state %v", root)
 	}
 	return statedb, nil
 }
-func (c *testBlockChain) setHook(hook func(*types.Header)) {
+func (c *testBlockChain) setHook(hook func(common.Hash)) {
 	c.lock.Lock()
 	defer c.lock.Unlock()
 	c.hook = hook
@@ -98,9 +98,6 @@ func (c *testBlockChain) advance(timestamp uint64, change func(*state.StateDB)) 
 	next.ParentHash = c.head.Hash()
 	next.Number.Add(next.Number, common.Big1)
 	next.Root = common.BigToHash(next.Number)
-	if next.SlotNumber != nil {
-		*next.SlotNumber++
-	}
 	next.Time = timestamp
 	statedb := c.states[c.head.Root].Copy()
 	if change != nil {
@@ -139,7 +136,7 @@ func setupFramePool(t *testing.T, slots uint64, change func(*state.StateDB)) (*F
 	if change != nil {
 		change(statedb)
 	}
-	head := &types.Header{Root: common.BigToHash(big.NewInt(1)), Number: big.NewInt(1), Time: 100, GasLimit: 30_000_000, GasUsed: 15_000_000, BaseFee: big.NewInt(10), Difficulty: new(big.Int), SlotNumber: new(uint64)}
+	head := &types.Header{Root: common.BigToHash(big.NewInt(1)), Number: big.NewInt(1), Time: 100, GasLimit: 30_000_000, GasUsed: 15_000_000, BaseFee: big.NewInt(10), Difficulty: new(big.Int)}
 	chain := &testBlockChain{
 		config: &config, head: head, states: map[common.Hash]*state.StateDB{head.Root: statedb},
 		blocks: map[common.Hash]*types.Block{head.Hash(): types.NewBlockWithHeader(head)},
@@ -172,37 +169,56 @@ func signedPoolTx(t *testing.T, senderID, payerID int, nonce, fee, tip uint64, d
 		binary.BigEndian.PutUint64(data, *deadline)
 		frames = append([]types.Frame{{Mode: types.ModeVerify, Target: &target, Data: data, GasLimits: types.Limits{Execution: 10_000}, Value: new(uint256.Int)}}, frames...)
 	}
-	inner := &types.FrameTx{
-		ChainID: uint256.MustFromBig(params.AllDevChainProtocolChanges.ChainID), Sender: sender, NonceKeys: []uint256.Int{{}}, NonceSeq: nonce, Frames: frames,
-		Fees: types.Fees{MaxFeePerGas: uint256.NewInt(fee), MaxPriorityFeePerGas: uint256.NewInt(tip), MaxFeePerBlobGas: new(uint256.Int)},
+	// The proof frames lead the list; the signature hash commits to each
+	// proof's length, so they are signed over placeholders of the final
+	// length. alter sees the proof frames at the front.
+	proofs := make([]types.Frame, len(keys))
+	for i, key := range keys {
+		proofs[i] = secp256k1ProofFrame(crypto.PubkeyToAddress(key.PublicKey))
 	}
-	for _, key := range keys {
-		inner.Signatures = append(inner.Signatures, types.SignatureEntry{Scheme: types.FrameTxSchemeSecp256k1, Signer: crypto.PubkeyToAddress(key.PublicKey).Bytes()})
+	inner := &types.FrameTx{
+		ChainID: uint256.MustFromBig(params.AllDevChainProtocolChanges.ChainID), Sender: sender, Nonce: nonce, Frames: append(proofs, frames...),
+		Fees: types.Fees{MaxPriorityFeePerGas: uint256.NewInt(tip)},
 	}
 	if alter != nil {
 		alter(inner)
 	}
-	hash := types.LatestSigner(params.AllDevChainProtocolChanges).Hash(types.NewTx(inner))
-	for i, key := range keys {
-		sig, err := crypto.Sign(hash[:], key)
+	// Unless altered, the max_fee budget is fee per unit of max_gas.
+	if inner.Fees.MaxFee == nil {
+		maxGas, err := types.FrameTxMaxGas(inner.Frames, inner.Sender)
 		if err != nil {
 			t.Fatal(err)
 		}
-		inner.Signatures[i].Signature = append([]byte{sig[64]}, sig[:64]...)
+		inner.Fees.MaxFee = new(uint256.Int).Mul(uint256.NewInt(fee), uint256.NewInt(maxGas))
+	}
+	hash := types.LatestSigner(params.AllDevChainProtocolChanges).Hash(types.NewTx(inner))
+	for i, key := range keys {
+		signProofFrame(t, &inner.Frames[i], hash, key)
 	}
 	return types.NewTx(inner)
 }
 
 func poolTxData(tx *types.Transaction) *types.FrameTx {
 	return &types.FrameTx{
-		ChainID: uint256.MustFromBig(tx.ChainId()), NonceKeys: tx.FrameNonceKeys(), NonceSeq: tx.Nonce(), Sender: *tx.FrameSender(),
-		Frames: tx.Frames(), Signatures: append(types.SignatureList(nil), tx.FrameSignatures()...),
-		Fees: types.Fees{MaxFeePerGas: uint256.MustFromBig(tx.GasFeeCap()), MaxPriorityFeePerGas: uint256.MustFromBig(tx.GasTipCap()), MaxFeePerBlobGas: new(uint256.Int)},
+		ChainID: uint256.MustFromBig(tx.ChainId()), Nonce: tx.Nonce(), Sender: *tx.FrameSender(),
+		Frames: slices.Clone(tx.Frames()),
+		Fees:   types.Fees{MaxFee: tx.FrameMaxFee(), MaxPriorityFeePerGas: uint256.MustFromBig(tx.GasTipCap())},
 	}
 }
 
+// forgeProof returns tx with the proof of its first proof frame zeroed, so
+// that its claim no longer holds.
+func forgeProof(tx *types.Transaction) *types.Transaction {
+	inner := poolTxData(tx)
+	data := slices.Clone(inner.Frames[0].Data)
+	clear(data[params.FrameTxClaimLength:])
+	inner.Frames[0].Data = data
+	return types.NewTx(inner)
+}
+
+// txCost returns the payer reservation of a pool transaction: its max_fee.
 func txCost(tx *types.Transaction) *uint256.Int {
-	return new(uint256.Int).Mul(uint256.NewInt(tx.Gas()), uint256.MustFromBig(tx.GasFeeCap()))
+	return tx.FrameMaxFee()
 }
 func addPoolTx(t *testing.T, pool *FramePool, tx *types.Transaction, want error) {
 	t.Helper()
@@ -253,7 +269,7 @@ func assertFramePoolConsistent(t *testing.T, p *FramePool) {
 	slots := make(map[common.Address]map[common.Hash]map[common.Hash]struct{})
 	usages := make(map[common.Address]*payerUsage)
 	var used uint64
-	for _, entry := range p.txs {
+	for sender, entry := range p.txs {
 		hash := entry.tx.Hash()
 		if p.all[hash] != entry || p.evict[entry.index] != entry {
 			t.Fatal("live transaction missing from lookup or eviction heap")
@@ -280,15 +296,23 @@ func assertFramePoolConsistent(t *testing.T, p *FramePool) {
 			}
 			accounts[addr][hash] = fields
 		}
-		for location := range entry.dependencies.slots {
-			addr, slot := location.address, location.slot
-			if slots[addr] == nil {
-				slots[addr] = make(map[common.Hash]map[common.Hash]struct{})
+		for slot := range entry.dependencies.slots {
+			if slots[sender] == nil {
+				slots[sender] = make(map[common.Hash]map[common.Hash]struct{})
 			}
-			if slots[addr][slot] == nil {
-				slots[addr][slot] = make(map[common.Hash]struct{})
+			if slots[sender][slot] == nil {
+				slots[sender][slot] = make(map[common.Hash]struct{})
 			}
-			slots[addr][slot][hash] = struct{}{}
+			slots[sender][slot][hash] = struct{}{}
+		}
+		for slot := range entry.dependencies.keystoreSlots {
+			if slots[params.KeystoreAddress] == nil {
+				slots[params.KeystoreAddress] = make(map[common.Hash]map[common.Hash]struct{})
+			}
+			if slots[params.KeystoreAddress][slot] == nil {
+				slots[params.KeystoreAddress][slot] = make(map[common.Hash]struct{})
+			}
+			slots[params.KeystoreAddress][slot][hash] = struct{}{}
 		}
 	}
 	if used != p.slots || len(p.all) != len(p.txs) || len(p.evict) != len(p.txs) || !reflect.DeepEqual(usages, p.payers) || !reflect.DeepEqual(accounts, p.byAccount) || !reflect.DeepEqual(slots, p.bySlot) {
@@ -309,16 +333,14 @@ func TestValidateTxBasics(t *testing.T) {
 		alter func(*types.FrameTx)
 		want  error
 	}{
-		{"shape before signature", func(tx *types.FrameTx) { tx.Frames = append(tx.Frames, verifyFrame(types.ApproveExecutionAndPayment)) }, ErrInvalidPrefix},
-		{"execution budget before signature", func(tx *types.FrameTx) { tx.Frames[0].GasLimits.Execution = MaxVerifyGas }, ErrPrefixGasLimit},
-		{"state budget before signature", func(tx *types.FrameTx) { tx.Frames[0].GasLimits.State = MaxVerifyStateGas + 1 }, ErrPrefixGasLimit},
-		{"bad signature", nil, types.ErrFrameTxInvalidSignature},
+		{"shape before proof", func(tx *types.FrameTx) { tx.Frames = append(tx.Frames, verifyFrame(types.ApproveExecutionAndPayment)) }, ErrInvalidPrefix},
+		{"execution budget before proof", func(tx *types.FrameTx) { tx.Frames[1].GasLimits.Execution = MaxVerifyGas }, ErrPrefixGasLimit},
+		{"state budget before proof", func(tx *types.FrameTx) { tx.Frames[1].GasLimits.State = MaxVerifyStateGas + 1 }, ErrPrefixGasLimit},
+		{"bad proof", nil, core.ErrFrameTxInvalidExecution},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			tx := signedPoolTx(t, 1, 0, 0, 20, 2, nil, tc.alter)
-			inner := poolTxData(tx)
-			inner.Signatures[0].Signature = make([]byte, 65)
-			if err := pool.ValidateTxBasics(types.NewTx(inner)); !errors.Is(err, tc.want) {
+			tx := forgeProof(signedPoolTx(t, 1, 0, 0, 20, 2, nil, tc.alter))
+			if err := pool.ValidateTxBasics(tx); !errors.Is(err, tc.want) {
 				t.Fatalf("got %v, want %v", err, tc.want)
 			}
 		})
@@ -342,15 +364,13 @@ func TestForgedAdmissionAndReplacement(t *testing.T) {
 		corrupt bool
 		want    error
 	}{
-		{"invalid signature", true, types.ErrFrameTxInvalidSignature},
-		{"valid attacker signature without sender approval", false, core.ErrFrameTxInvalidExecution},
+		{"invalid proof", true, core.ErrFrameTxInvalidExecution},
+		{"valid attacker proof without sender approval", false, core.ErrFrameTxInvalidExecution},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			forged := signedPoolTx(t, 2, 0, 0, 40, 4, nil, func(tx *types.FrameTx) { tx.Sender = poolAddress(t, 1) })
 			if tc.corrupt {
-				inner := poolTxData(forged)
-				inner.Signatures[0].Signature = make([]byte, 65)
-				forged = types.NewTx(inner)
+				forged = forgeProof(forged)
 			}
 			addPoolTx(t, pool, forged, tc.want)
 			assertLive(t, pool, victim, true)
@@ -359,9 +379,7 @@ func TestForgedAdmissionAndReplacement(t *testing.T) {
 			// The same forgery for an unpooled sender must never acquire a hold.
 			fresh := signedPoolTx(t, 2, 0, 0, 40, 4, nil, func(tx *types.FrameTx) { tx.Sender = poolAddress(t, 3) })
 			if tc.corrupt {
-				inner := poolTxData(fresh)
-				inner.Signatures[0].Signature = make([]byte, 65)
-				fresh = types.NewTx(inner)
+				fresh = forgeProof(fresh)
 			}
 			addPoolTx(t, pool, fresh, tc.want)
 			assertReleased(t, other, poolAddress(t, 3))
@@ -687,9 +705,8 @@ func TestAcceptedEventsAndRemoval(t *testing.T) {
 	addPoolTx(t, pool, first, nil)
 	addPoolTx(t, pool, signedPoolTx(t, 2, 0, 0, 20, 1, nil, nil), txpool.ErrUnderpriced)
 	addPoolTx(t, pool, signedPoolTx(t, 1, 0, 0, 22, 2, nil, nil), txpool.ErrReplaceUnderpriced)
-	forged := poolTxData(signedPoolTx(t, 1, 0, 0, 40, 4, nil, nil))
-	forged.Signatures[0].Signature = make([]byte, 65)
-	addPoolTx(t, pool, types.NewTx(forged), types.ErrFrameTxInvalidSignature)
+	forged := forgeProof(signedPoolTx(t, 1, 0, 0, 40, 4, nil, nil))
+	addPoolTx(t, pool, forged, core.ErrFrameTxInvalidExecution)
 	replacement := signedPoolTx(t, 1, 0, 0, 22, 3, nil, nil)
 	addPoolTx(t, pool, replacement, nil)
 	pool.SetGasTip(big.NewInt(4))
@@ -911,8 +928,8 @@ func TestAdmissionHeadChangeRetry(t *testing.T) {
 	pool, chain, other := setupFramePool(t, 10, nil)
 	old := chain.CurrentBlock()
 	entered, release := make(chan struct{}), make(chan struct{})
-	chain.setHook(func(head *types.Header) {
-		if head.Root == old.Root {
+	chain.setHook(func(root common.Hash) {
+		if root == old.Root {
 			close(entered)
 			<-release
 		}
@@ -936,8 +953,8 @@ func TestAdmissionHeadChangeRetryBound(t *testing.T) {
 	pool, chain, other := setupFramePool(t, 10, nil)
 	old := chain.CurrentBlock()
 	first, releaseFirst := make(chan struct{}), make(chan struct{})
-	chain.setHook(func(head *types.Header) {
-		if head.Root == old.Root {
+	chain.setHook(func(root common.Hash) {
+		if root == old.Root {
 			close(first)
 			<-releaseFirst
 		}
@@ -949,8 +966,8 @@ func TestAdmissionHeadChangeRetryBound(t *testing.T) {
 	next := chain.advance(101, nil)
 	pool.Reset(old, next)
 	second, releaseSecond := make(chan struct{}), make(chan struct{})
-	chain.setHook(func(head *types.Header) {
-		if head.Root == next.Root {
+	chain.setHook(func(root common.Hash) {
+		if root == next.Root {
 			close(second)
 			<-releaseSecond
 		}
@@ -984,25 +1001,24 @@ func TestDependenciesReleasedOnReplacementAndClear(t *testing.T) {
 }
 
 func TestCheckedPayerCostAndExposure(t *testing.T) {
-	sample := signedPoolTx(t, 1, 20, 0, 20, 2, nil, nil)
 	max := new(uint256.Int).SetAllOne()
-	// Leave headroom for signature-byte calldata gas while making each cost
-	// roughly two thirds of the maximum balance.
-	fee := new(uint256.Int).Div(max, uint256.NewInt(sample.Gas()*3/2))
+	// Each budget is roughly two thirds of the maximum balance.
+	budget := new(uint256.Int).Div(max, uint256.NewInt(3))
+	budget.Lsh(budget, 1)
 	pool, _, other := setupFramePool(t, 10, func(s *state.StateDB) {
 		s.SetBalance(poolAddress(t, 20), max, tracing.BalanceChangeUnspecified)
 	})
 	first := signedPoolTx(t, 1, 20, 0, 20, 2, nil, func(tx *types.FrameTx) {
-		tx.Fees.MaxFeePerGas = fee
+		tx.Fees.MaxFee = budget
 	})
 	addPoolTx(t, pool, first, nil)
 	// Each tx is individually solvent, but summing them overflows uint256.
 	second := signedPoolTx(t, 2, 20, 0, 20, 2, nil, func(tx *types.FrameTx) {
-		tx.Fees.MaxFeePerGas = fee
+		tx.Fees.MaxFee = budget
 	})
 	addPoolTx(t, pool, second, core.ErrInsufficientFunds)
 	overflow := signedPoolTx(t, 3, 20, 0, 20, 2, nil, func(tx *types.FrameTx) {
-		tx.Fees.MaxFeePerGas = max
+		tx.Fees.MaxFee = max
 	})
 	addPoolTx(t, pool, overflow, core.ErrInsufficientFunds)
 	assertLive(t, pool, first, true)
@@ -1091,17 +1107,15 @@ func TestAdmissionCheapPoolRejections(t *testing.T) {
 			waitAnnounced(t, pool)
 			tx := tc.makeTx(t, victim)
 			if tc.want != txpool.ErrAlreadyKnown {
-				inner := poolTxData(tx)
-				inner.Signatures[0].Signature = make([]byte, 65)
-				tx = types.NewTx(inner)
-				// The standalone interface still verifies signatures instead
-				// of consulting replacement or capacity policy.
-				if err := pool.ValidateTxBasics(tx); !errors.Is(err, types.ErrFrameTxInvalidSignature) {
-					t.Fatalf("ValidateTxBasics got %v, want invalid signature", err)
+				tx = forgeProof(tx)
+				// The standalone interface still verifies claims instead of
+				// consulting replacement or capacity policy.
+				if err := pool.ValidateTxBasics(tx); !errors.Is(err, core.ErrFrameTxInvalidExecution) {
+					t.Fatalf("ValidateTxBasics got %v, want invalid claim", err)
 				}
 			}
 			var statesOpened int
-			chain.setHook(func(*types.Header) { statesOpened++ })
+			chain.setHook(func(common.Hash) { statesOpened++ })
 			events := make(chan core.NewTxsEvent, 1)
 			sub := pool.SubscribeTransactions(events, false)
 			defer sub.Unsubscribe()
@@ -1160,7 +1174,7 @@ func TestAdmissionPoolPrechecksRecheckedAtCommit(t *testing.T) {
 			}
 			entered, release := make(chan struct{}), make(chan struct{})
 			var statesOpened atomic.Int32
-			chain.setHook(func(*types.Header) {
+			chain.setHook(func(common.Hash) {
 				if statesOpened.Add(1) == 1 {
 					close(entered)
 					<-release

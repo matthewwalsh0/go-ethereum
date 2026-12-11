@@ -20,22 +20,25 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
-	"slices"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/txpool"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/core/vm"
+	"github.com/ethereum/go-ethereum/params"
 	"github.com/holiman/uint256"
 )
 
 // ValidateTxBasics checks stateless consensus and public-mempool policy before
 // any sender-state access. Prefix shape and budgets precede cryptography.
 func (p *FramePool) ValidateTxBasics(tx *types.Transaction) error {
-	if _, err := p.classify(tx, p.head.Load()); err != nil {
+	head := p.head.Load()
+	prefix, err := p.classify(tx, head)
+	if err != nil {
 		return err
 	}
-	return p.verifySignatures(tx)
+	return p.verifyProtocolClaims(tx, head, prefix)
 }
 
 func (p *FramePool) validatePolicy(tx *types.Transaction, head *types.Header) error {
@@ -53,17 +56,50 @@ func (p *FramePool) classify(tx *types.Transaction, head *types.Header) (Prefix,
 		return Prefix{}, err
 	}
 	sender := *tx.FrameSender() // Shared validation checked the type and sender.
-	return ClassifyPrefix(tx.Frames(), sender, tx.FrameSignatures())
+	return ClassifyPrefix(tx.Frames(), sender)
 }
 
-func (p *FramePool) verifySignatures(tx *types.Transaction) error {
-	// The signer hash is the same canonical FrameSigHash used by
-	// core.TransactionToMessage. types.Sender alone does not verify these.
-	return types.ValidateFrameTxSignatures(tx.FrameSignatures(), *tx.FrameSender(), p.signer.Hash(tx))
+// verifyProtocolClaims evaluates the proof frames whose verifier is a
+// protocol verifier, which depend on no state, in frame order, stopping at
+// the first claim that does not hold. Proof frames with contract verifiers
+// are left to the prefix simulation, which takes the claims checked here as
+// holding.
+func (p *FramePool) verifyProtocolClaims(tx *types.Transaction, head *types.Header, prefix Prefix) error {
+	if prefix.ProofFrames == 0 {
+		return nil
+	}
+	rules := p.chain.Config().Rules(head.Number, head.Difficulty == nil || head.Difficulty.Sign() == 0, head.Time)
+	// The same canonical signature hash core.TransactionToMessage installs;
+	// types.Sender alone verifies nothing.
+	return verifyProtocolClaims(tx.Frames()[:prefix.ProofFrames], *tx.FrameSender(), p.signer.Hash(tx), rules)
 }
 
-// Add validates and immediately integrates the batch. Signatures are verified
-// once per admission; prefix simulations always run outside the pool lock.
+// verifyProtocolClaims evaluates the protocol verifiers among the given proof
+// frames natively. A frame whose budget cannot cover its verifier fails its
+// claim as it would in a block.
+func verifyProtocolClaims(proofs []types.Frame, sender common.Address, sigHash common.Hash, rules params.Rules) error {
+	for i := range proofs {
+		frame := &proofs[i]
+		verifier, ok := vm.LookupProtocolVerifier(rules, frame.ResolvedTarget(sender))
+		if !ok {
+			continue
+		}
+		if frame.GasLimits.Execution < params.WarmAccountAccessAmsterdam+verifier.Gas {
+			return fmt.Errorf("%w: proof frame %d cannot cover its verifier", core.ErrFrameTxInvalidExecution, i)
+		}
+		key, msg, proof := frame.ResolveClaim(sigHash)
+		input := make([]byte, 0, params.FrameTxClaimLength+len(proof))
+		input = append(append(append(input, key[:]...), msg[:]...), proof...)
+		if !verifier.Verify(input) {
+			return fmt.Errorf("%w: proof frame %d claim does not hold", core.ErrFrameTxInvalidExecution, i)
+		}
+	}
+	return nil
+}
+
+// Add validates and immediately integrates the batch. Protocol-verifier claims
+// are checked once per admission; prefix simulations always run outside the
+// pool lock.
 func (p *FramePool) Add(txs []*types.Transaction, _ bool) []error {
 	errs := make([]error, len(txs))
 	for i, tx := range txs {
@@ -94,10 +130,7 @@ func (p *FramePool) add(tx *types.Transaction, reorg bool) error {
 	if err := p.precheck(entry); err != nil {
 		return err
 	}
-	if _, overflow := entry.maxCost.MulOverflow(uint256.NewInt(tx.Gas()), &entry.feeCap); overflow {
-		return core.ErrInsufficientFunds
-	}
-	if err := p.verifySignatures(tx); err != nil {
+	if err := p.verifyProtocolClaims(tx, validatedHead, prefix); err != nil {
 		return err
 	}
 	if p.hasPendingAuth != nil && p.hasPendingAuth(entry.sender) {
@@ -137,7 +170,7 @@ func (p *FramePool) add(tx *types.Transaction, reorg bool) error {
 			return rejected(err, executed)
 		}
 		// Fork rules and the block gas limit may have changed since the basics
-		// check. Recheck only on a head change, without verifying signatures.
+		// check. Recheck only on a head change, without verifying claims.
 		if head != validatedHead {
 			err = p.validatePolicy(tx, head)
 			if err == nil {
@@ -146,7 +179,7 @@ func (p *FramePool) add(tx *types.Transaction, reorg bool) error {
 		}
 		if err == nil {
 			var result *simResult
-			statedb, stateErr := p.chain.StateAt(head)
+			statedb, stateErr := p.chain.StateAt(head.Root, head.Number, head.Time)
 			if stateErr != nil {
 				err = stateErr
 			} else {
@@ -199,8 +232,12 @@ func rejected(err error, executed bool) error {
 // rechecks the payer against the simulated approval. The caller holds the
 // write lock.
 func (p *FramePool) precheckState(entry *frameTx) error {
-	if err := checkNonces(p.state, entry.tx); err != nil {
-		return err
+	nonce, next := p.state.GetNonce(entry.sender), entry.tx.Nonce()
+	if next < nonce {
+		return fmt.Errorf("%w: address %v, tx: %d state: %d", core.ErrNonceTooLow, entry.sender, next, nonce)
+	}
+	if next > nonce {
+		return fmt.Errorf("%w: address %v, tx: %d state: %d", core.ErrNonceTooHigh, entry.sender, next, nonce)
 	}
 	payer := entry.prefix.Payer
 	coded := entry.prefix.PayFrame >= 0 && p.state.GetCodeSize(payer) != 0
@@ -244,6 +281,10 @@ func (p *FramePool) precheck(entry *frameTx) error {
 	if p.all[entry.tx.Hash()] != nil {
 		return txpool.ErrAlreadyKnown
 	}
+	// The payer's reservation is the transaction's max_fee, the upper bound
+	// of its escrow at any base fees (EIP-8141). feeCap is that budget's
+	// per-gas view, which the miner prices against the base fee.
+	entry.maxCost.Set(entry.tx.FrameMaxFee())
 	entry.feeCap.Set(uint256.MustFromBig(entry.tx.GasFeeCap()))
 	entry.tipCap.Set(uint256.MustFromBig(entry.tx.GasTipCap()))
 	old, err := p.checkReplacement(entry)
@@ -260,10 +301,10 @@ func (p *FramePool) precheck(entry *frameTx) error {
 func (p *FramePool) checkReplacement(entry *frameTx) (*frameTx, error) {
 	old := p.txs[entry.sender]
 	if old != nil {
-		if old.tx.Nonce() != entry.tx.Nonce() || !slices.Equal(old.tx.FrameNonceKeys(), entry.tx.FrameNonceKeys()) {
+		if old.tx.Nonce() != entry.tx.Nonce() {
 			return nil, ErrSenderPending
 		}
-		if !p.bumped(&old.feeCap, &entry.feeCap) || !p.bumped(&old.tipCap, &entry.tipCap) {
+		if !p.bumped(&old.maxCost, &entry.maxCost) || !p.bumped(&old.tipCap, &entry.tipCap) {
 			return nil, txpool.ErrReplaceUnderpriced
 		}
 	}

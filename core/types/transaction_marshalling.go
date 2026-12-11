@@ -33,17 +33,17 @@ type txJSON struct {
 
 	ChainID              *hexutil.Big           `json:"chainId,omitempty"`
 	Nonce                *hexutil.Uint64        `json:"nonce"`
-	NonceKeys            []hexutil.U256         `json:"nonceKeys,omitempty"` // EIP-8250 nonce keys of a frame transaction
 	Sender               *common.Address        `json:"sender,omitempty"`
-	From                 *common.Address        `json:"from,omitempty"` // JSON-RPC name for a frame transaction's sender
+	From                 *common.Address        `json:"from,omitempty"`      // JSON-RPC name for a frame transaction's sender
+	NonceKeys            []hexutil.U256         `json:"nonceKeys,omitempty"` // reserved, empty list of a frame transaction
 	Frames               []Frame                `json:"frames,omitempty"`
-	Signatures           SignatureList          `json:"signatures,omitempty"`
 	To                   *common.Address        `json:"to"`
 	Gas                  *hexutil.Uint64        `json:"gas"`
 	GasPrice             *hexutil.Big           `json:"gasPrice"`
 	MaxPriorityFeePerGas *hexutil.Big           `json:"maxPriorityFeePerGas"`
 	MaxFeePerGas         *hexutil.Big           `json:"maxFeePerGas"`
 	MaxFeePerBlobGas     *hexutil.Big           `json:"maxFeePerBlobGas,omitempty"`
+	MaxFee               *hexutil.Big           `json:"maxFee,omitempty"` // EIP-8141 fee budget of a frame transaction
 	Value                *hexutil.Big           `json:"value"`
 	Input                *hexutil.Bytes         `json:"input"`
 	AccessList           *AccessList            `json:"accessList,omitempty"`
@@ -69,7 +69,7 @@ func (tx *txJSON) yParityValue() (*big.Int, error) {
 	if tx.YParity != nil {
 		val := uint64(*tx.YParity)
 		if val != 0 && val != 1 {
-			return nil, errInvalidYParity
+			return nil, ErrInvalidYParity
 		}
 		bigval := new(big.Int).SetUint64(val)
 		if tx.V != nil && tx.V.ToInt().Cmp(bigval) != 0 {
@@ -177,18 +177,16 @@ func (tx *Transaction) MarshalJSON() ([]byte, error) {
 		enc.YParity = (*hexutil.Uint64)(&yparity)
 	case *FrameTx:
 		enc.ChainID = (*hexutil.Big)(itx.ChainID.ToBig())
-		enc.Nonce = (*hexutil.Uint64)(&itx.NonceSeq)
-		enc.NonceKeys = make([]hexutil.U256, len(itx.NonceKeys))
-		for i, key := range itx.NonceKeys {
-			enc.NonceKeys[i] = hexutil.U256(key)
-		}
+		enc.Nonce = (*hexutil.Uint64)(&itx.Nonce)
 		sender := itx.Sender
 		enc.Sender = &sender
+		enc.NonceKeys = make([]hexutil.U256, len(itx.NonceKeys))
+		for i, key := range itx.NonceKeys {
+			enc.NonceKeys[i] = hexutil.U256(*key)
+		}
 		enc.Frames = itx.Frames
-		enc.Signatures = itx.Signatures
-		enc.MaxFeePerGas = (*hexutil.Big)(itx.Fees.MaxFeePerGas.ToBig())
+		enc.MaxFee = (*hexutil.Big)(itx.Fees.MaxFee.ToBig())
 		enc.MaxPriorityFeePerGas = (*hexutil.Big)(itx.Fees.MaxPriorityFeePerGas.ToBig())
-		enc.MaxFeePerBlobGas = (*hexutil.Big)(itx.Fees.MaxFeePerBlobGas.ToBig())
 		enc.BlobVersionedHashes = itx.BlobVersionedHashes
 	}
 	return json.Marshal(&enc)
@@ -544,14 +542,7 @@ func (tx *Transaction) UnmarshalJSON(input []byte) error {
 		if dec.Nonce == nil {
 			return errors.New("missing required field 'nonce' in transaction")
 		}
-		itx.NonceSeq = uint64(*dec.Nonce)
-		if dec.NonceKeys == nil {
-			return errors.New("missing required field 'nonceKeys' in transaction")
-		}
-		itx.NonceKeys = make([]uint256.Int, len(dec.NonceKeys))
-		for i, key := range dec.NonceKeys {
-			itx.NonceKeys[i] = uint256.Int(key)
-		}
+		itx.Nonce = uint64(*dec.Nonce)
 		switch {
 		case dec.Sender != nil:
 			itx.Sender = *dec.Sender
@@ -564,21 +555,21 @@ func (tx *Transaction) UnmarshalJSON(input []byte) error {
 			return errors.New("missing required field 'frames' in transaction")
 		}
 		itx.Frames = dec.Frames
-		itx.Signatures = dec.Signatures
-		if itx.Signatures == nil {
-			itx.Signatures = SignatureList{}
+		itx.NonceKeys = make([]*uint256.Int, len(dec.NonceKeys))
+		for i := range dec.NonceKeys {
+			itx.NonceKeys[i] = (*uint256.Int)(&dec.NonceKeys[i])
+		}
+		if dec.MaxFee == nil {
+			return errors.New("missing required field 'maxFee' for txdata")
+		}
+		if itx.Fees.MaxFee, overflow = uint256.FromBig((*big.Int)(dec.MaxFee)); overflow {
+			return errors.New("'maxFee' value overflows uint256")
 		}
 		if dec.MaxPriorityFeePerGas == nil {
 			return errors.New("missing required field 'maxPriorityFeePerGas' for txdata")
 		}
-		itx.Fees.MaxPriorityFeePerGas = uint256.MustFromBig((*big.Int)(dec.MaxPriorityFeePerGas))
-		if dec.MaxFeePerGas == nil {
-			return errors.New("missing required field 'maxFeePerGas' for txdata")
-		}
-		itx.Fees.MaxFeePerGas = uint256.MustFromBig((*big.Int)(dec.MaxFeePerGas))
-		itx.Fees.MaxFeePerBlobGas = new(uint256.Int)
-		if dec.MaxFeePerBlobGas != nil {
-			itx.Fees.MaxFeePerBlobGas = uint256.MustFromBig((*big.Int)(dec.MaxFeePerBlobGas))
+		if itx.Fees.MaxPriorityFeePerGas, overflow = uint256.FromBig((*big.Int)(dec.MaxPriorityFeePerGas)); overflow {
+			return errors.New("'maxPriorityFeePerGas' value overflows uint256")
 		}
 		itx.BlobVersionedHashes = dec.BlobVersionedHashes
 		if itx.BlobVersionedHashes == nil {
