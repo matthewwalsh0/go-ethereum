@@ -513,15 +513,6 @@ func (p *FramePool) indexDependencies(entry *frameTx) {
 		}
 		p.bySlot[entry.sender][slot][hash] = struct{}{}
 	}
-	for slot := range entry.dependencies.keystoreSlots {
-		if p.bySlot[params.KeystoreAddress] == nil {
-			p.bySlot[params.KeystoreAddress] = make(map[common.Hash]map[common.Hash]struct{})
-		}
-		if p.bySlot[params.KeystoreAddress][slot] == nil {
-			p.bySlot[params.KeystoreAddress][slot] = make(map[common.Hash]struct{})
-		}
-		p.bySlot[params.KeystoreAddress][slot][hash] = struct{}{}
-	}
 }
 
 func (p *FramePool) unindexDependencies(entry *frameTx) {
@@ -540,15 +531,6 @@ func (p *FramePool) unindexDependencies(entry *frameTx) {
 	}
 	if len(p.bySlot[entry.sender]) == 0 {
 		delete(p.bySlot, entry.sender)
-	}
-	for slot := range entry.dependencies.keystoreSlots {
-		delete(p.bySlot[params.KeystoreAddress][slot], hash)
-		if len(p.bySlot[params.KeystoreAddress][slot]) == 0 {
-			delete(p.bySlot[params.KeystoreAddress], slot)
-		}
-	}
-	if len(p.bySlot[params.KeystoreAddress]) == 0 {
-		delete(p.bySlot, params.KeystoreAddress)
 	}
 }
 

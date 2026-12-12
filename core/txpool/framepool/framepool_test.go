@@ -305,15 +305,6 @@ func assertFramePoolConsistent(t *testing.T, p *FramePool) {
 			}
 			slots[sender][slot][hash] = struct{}{}
 		}
-		for slot := range entry.dependencies.keystoreSlots {
-			if slots[params.KeystoreAddress] == nil {
-				slots[params.KeystoreAddress] = make(map[common.Hash]map[common.Hash]struct{})
-			}
-			if slots[params.KeystoreAddress][slot] == nil {
-				slots[params.KeystoreAddress][slot] = make(map[common.Hash]struct{})
-			}
-			slots[params.KeystoreAddress][slot][hash] = struct{}{}
-		}
 	}
 	if used != p.slots || len(p.all) != len(p.txs) || len(p.evict) != len(p.txs) || !reflect.DeepEqual(usages, p.payers) || !reflect.DeepEqual(accounts, p.byAccount) || !reflect.DeepEqual(slots, p.bySlot) {
 		t.Fatal("pool accounting or dependency indexes inconsistent with live contents")

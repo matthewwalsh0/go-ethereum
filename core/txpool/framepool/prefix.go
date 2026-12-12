@@ -27,15 +27,9 @@ import (
 	"github.com/ethereum/go-ethereum/params"
 )
 
-// PQDevnetMaxVerifyGas replaces EIP-8141's MAX_VERIFY_GAS of 100k on the PQ
-// PoC devnet: an account created by the EIP-8130 Keystore in the deploy frame
-// uses about 57k execution gas there, which with an SLH-DSA-SHA2-128s proof
-// frame (30.1k) and the VERIFY frame does not fit 100k.
-const PQDevnetMaxVerifyGas uint64 = 150_000
-
 // Public-mempool policy limits from EIP-8141 (not consensus parameters).
 const (
-	MaxVerifyGas                            uint64 = PQDevnetMaxVerifyGas
+	MaxVerifyGas                            uint64 = 100_000
 	MaxVerifyStateGas                       uint64 = 500_000
 	MaxPendingTxsUsingNonCanonicalPaymaster        = 1
 )

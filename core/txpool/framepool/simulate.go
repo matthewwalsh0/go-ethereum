@@ -53,12 +53,11 @@ const (
 )
 
 // dependencies stores keys only. Each field is independently invalidated by
-// block access list changes; read and written storage slots are in the
-// sender's account, or in the canonical EIP-8130 Keystore's.
+// block access list changes; read and written storage slots are always in the
+// sender's account.
 type dependencies struct {
-	accounts      map[common.Address]accountFields
-	slots         map[common.Hash]struct{}
-	keystoreSlots map[common.Hash]struct{}
+	accounts map[common.Address]accountFields
+	slots    map[common.Hash]struct{}
 }
 
 func (d *dependencies) add(address common.Address, fields accountFields) {
@@ -95,7 +94,7 @@ func simulate(config *params.ChainConfig, head *types.Header, statedb *state.Sta
 	}
 	sender := msg.From
 	expectedPayer := prefix.Payer
-	result := &simResult{dependencies: dependencies{accounts: make(map[common.Address]accountFields), slots: make(map[common.Hash]struct{}), keystoreSlots: make(map[common.Hash]struct{})}}
+	result := &simResult{dependencies: dependencies{accounts: make(map[common.Address]accountFields), slots: make(map[common.Hash]struct{})}}
 	result.payerBalance = new(uint256.Int).Set(statedb.GetBalance(expectedPayer))
 	deps := &result.dependencies
 	deps.add(sender, dependencyNonce|dependencyBalance|dependencyCode)
@@ -149,10 +148,6 @@ func simulate(config *params.ChainConfig, head *types.Header, statedb *state.Sta
 	if ctx.Difficulty.Sign() == 0 {
 		ctx.Random = &head.MixDigest
 	}
-	// A frame account may authenticate with the canonical EIP-8130 Keystore,
-	// and be created by it in the deploy frame, whose storage accesses are
-	// tracked like the sender's, as its native mempool integration allows.
-	canonicalKeystore := statedb.GetCodeHash(params.KeystoreAddress) == params.KeystoreCodeHash
 	precompiles := make(map[common.Address]struct{})
 	for _, address := range vm.ActivePrecompiles(config.Rules(head.Number, ctx.Random != nil, head.Time)) {
 		precompiles[address] = struct{}{}
@@ -242,14 +237,6 @@ func simulate(config *params.ChainConfig, head *types.Header, statedb *state.Sta
 					deps.add(creator, dependencyNonce)
 				}
 			case vm.SSTORE, vm.SLOAD:
-				// The deploy frame may create the sender with the Keystore's
-				// createAccount, which initializes the sender's actors.
-				if canonicalKeystore && scope.Address() == params.KeystoreAddress && (op == vm.SLOAD || frame == prefix.DeployFrame) {
-					if stack := scope.StackData(); len(stack) > 0 {
-						deps.keystoreSlots[common.Hash(stack[len(stack)-1].Bytes32())] = struct{}{}
-					}
-					break
-				}
 				if op == vm.SSTORE && (frame != prefix.DeployFrame || scope.Address() != sender) {
 					reject("storage write outside sender deploy")
 				} else if scope.Address() != sender {

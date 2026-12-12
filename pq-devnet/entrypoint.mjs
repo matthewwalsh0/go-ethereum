@@ -2,12 +2,16 @@
 // then Frame Scan, and checks both. An image built on this one can add checks by setting PQ_DEVNET_CHECKS to a module
 // whose default export is called with { rpc, tick } and may return more lines for the Ready message, and start from its own chain by setting PQ_DEVNET_SNAPSHOT.
 //
+// contracts.txt lists only the contracts deployed into the snapshot: the authenticators of the PQ algorithms not selected
+// with PQ_ALGORITHMS at build time, or whose protocol verifier the geth build lacks, are absent.
+//
 // Env: PUBLIC_RPC_URL and PUBLIC_EXPLORER_URL, the URLs printed for the host (default the standard ports).
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 
 const DATA = '/data';
 const EXPLORER = 'http://127.0.0.1:8780';
+const AUTHENTICATORS = ['LeanSPHINCSAuthenticator', 'MLDSA44Authenticator', 'SLHDSAAuthenticator'];
 const KEYSTORE = '0x813012Bd8D971928475235BBac6F0488c4A100AC';
 const RPC = 'http://127.0.0.1:8545';
 const SNAPSHOT = process.env.PQ_DEVNET_SNAPSHOT ?? '/snapshot';
@@ -50,18 +54,24 @@ async function main() {
   await waitFor('New blocks', async () => Number(await rpc('eth_blockNumber')) > block);
   tick(`New blocks every second (block ${Number(await rpc('eth_blockNumber'))})`);
 
-  for (const line of fs.readFileSync(`${DATA}/contracts.txt`, 'utf8').trim().split('\n')) {
-    const [name, address] = line.split(' ');
+  const contracts = new Map();
+  for (const line of fs.readFileSync(`${DATA}/contracts.txt`, 'utf8').split('\n')) {
+    const [name, address] = line.trim().split(/\s+/u);
+    if (!name || !/^0x[0-9a-fA-F]{40}$/u.test(address ?? '')) continue;
     if ((await rpc('eth_getCode', [address, 'latest'])) === '0x') {
       throw new Error(`${name} is not deployed at ${address}`);
     }
+    contracts.set(name, address);
     tick(`${name} deployed at ${address}`);
+  }
+  for (const name of AUTHENTICATORS.filter((name) => !contracts.has(name))) {
+    console.log(`! ${name} not deployed on this devnet, its algorithm is unsupported`);
   }
 
   start('Frame Scan', 'node', ['/frame-scan/server.mjs'], { HOST: '0.0.0.0', PORT: '8780', RPC });
   await waitFor('Frame Scan', async () => (await get('/api/home')).chainId === 1337);
   tick('Frame Scan serving the devnet');
-  if (!(await get(`/api/address/${KEYSTORE}`)).code?.startsWith('0x6')) {
+  if (!(await get(`/api/address/${contracts.get('Keystore') ?? KEYSTORE}`)).code?.startsWith('0x6')) {
     throw new Error('Frame Scan cannot read the Keystore contract');
   }
   tick('Frame Scan reads the contracts');

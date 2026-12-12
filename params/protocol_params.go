@@ -277,15 +277,6 @@ var (
 	MLDSA44VerifierAddress        = common.HexToAddress("0x81a4")
 	SLHDSASHA2128sVerifierAddress = common.HexToAddress("0x81a5")
 
-	// KeystoreAddress is the canonical EIP-8130 Keystore address, deployed
-	// with CREATE2 through the deterministic deployment proxy. The frame
-	// mempool tracks its storage like the sender's (PoC, not EIP-8141).
-	KeystoreAddress = common.HexToAddress("0x813012Bd8D971928475235BBac6F0488c4A100AC")
-
-	// KeystoreCodeHash is the keccak256 of the canonical EIP-8130 Keystore
-	// runtime code.
-	KeystoreCodeHash = common.HexToHash("0x9437c029a953305cb75e1f0e3fbe9fb92a4115c4b6771406e8fc9bd309113b67")
-
 	// FrameTxExpiryVerifier is the expiry verifier contract address
 	// (EIP-8141). The verifier is an ordinary contract deployed by a keyless
 	// transaction; the protocol does not install it.

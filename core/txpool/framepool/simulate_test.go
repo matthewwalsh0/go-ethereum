@@ -478,83 +478,53 @@ func TestSimulationRequiredApproval(t *testing.T) {
 	}
 }
 
-// Storage of the canonical EIP-8130 Keystore is readable and tracked; other
-// code at its address is foreign storage.
-func TestSimulationKeystoreStorage(t *testing.T) {
+// A VERIFY frame may DELEGATECALL shared code, such as a keystore library,
+// whose SLOADs then read the sender's own storage.
+func TestSimulationDelegatecallOwnStorage(t *testing.T) {
 	slot := common.HexToHash("0x42")
-	load := program.New().Push(slot).Op(vm.SLOAD, vm.POP, vm.STOP).Bytes()
-	code := approveCode(program.New().Call(nil, params.KeystoreAddress, 0, 0, 0, 0, 0).Op(vm.POP), types.ApproveExecutionAndPayment)
-	defer func(hash common.Hash) { params.KeystoreCodeHash = hash }(params.KeystoreCodeHash)
-	for _, tc := range []struct {
-		name      string
-		canonical bool
-		want      error
-	}{
-		{"canonical", true, nil},
-		{"non-canonical", false, ErrTraceViolation},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			params.KeystoreCodeHash = common.Hash{}
-			if tc.canonical {
-				params.KeystoreCodeHash = crypto.Keccak256Hash(load)
-			}
-			codes := map[common.Address][]byte{simulationSender: code, params.KeystoreAddress: load}
-			result, err := runSimulation(t, simulationSender, []types.Frame{verifyFrame(types.ApproveExecutionAndPayment)}, codes)
-			if !errors.Is(err, tc.want) {
-				t.Fatalf("got %v, want %v", err, tc.want)
-			}
-			if err != nil {
-				return
-			}
-			if _, ok := result.dependencies.keystoreSlots[slot]; !ok {
-				t.Fatal("missing keystore slot")
-			}
-		})
+	library := program.New().Push(slot).Op(vm.SLOAD, vm.POP, vm.STOP).Bytes()
+	code := map[common.Address][]byte{
+		simulationSender: approveCode(program.New().DelegateCall(nil, simulationHelper, 0, 0, 0, 0).Op(vm.POP), types.ApproveExecutionAndPayment),
+		simulationHelper: library,
+	}
+	result, err := runSimulation(t, simulationSender, []types.Frame{verifyFrame(types.ApproveExecutionAndPayment)}, code)
+	if err != nil {
+		t.Fatalf("delegatecall to own storage rejected: %v", err)
+	}
+	if _, ok := result.dependencies.slots[slot]; !ok {
+		t.Fatal("missing sender slot")
+	}
+	if result.dependencies.accounts[simulationHelper]&dependencyCode == 0 {
+		t.Fatal("missing library code dependency")
 	}
 }
 
-// The canonical Keystore may initialize the sender's actors while creating it
-// in the deploy frame, but not write its storage in other frames.
-func TestSimulationKeystoreCreateAccount(t *testing.T) {
-	runtime := approveCode(program.New(), types.ApproveExecutionAndPayment)
-	initcode := program.New().ReturnViaCodeCopy(runtime).Bytes()
-	salt := common.HexToHash("0xab")
-	sender := crypto.CreateAddress2(params.KeystoreAddress, salt, crypto.Keccak256(initcode))
+// A deploy frame through the deterministic deployment proxy may run init code
+// that writes the new sender's storage; the same write in a VERIFY frame is
+// rejected.
+func TestSimulationDeployFrameOwnSSTORE(t *testing.T) {
 	slot := common.HexToHash("0x42")
-	createAccount := program.New().Sstore(slot, 1).Create2(initcode, salt).Op(vm.POP).Bytes()
-	defer func(hash common.Hash) { params.KeystoreCodeHash = hash }(params.KeystoreCodeHash)
-	for _, tc := range []struct {
-		name      string
-		canonical bool
-		want      error
-	}{
-		{"canonical", true, nil},
-		{"non-canonical", false, ErrTraceViolation},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			params.KeystoreCodeHash = common.Hash{}
-			if tc.canonical {
-				params.KeystoreCodeHash = crypto.Keccak256Hash(createAccount)
-			}
-			keystore := params.KeystoreAddress
-			frames := []types.Frame{{Mode: types.ModeDefault, Target: &keystore, GasLimits: types.Limits{Execution: 50_000, State: 500_000}, Value: new(uint256.Int)}, verifyFrame(types.ApproveExecutionAndPayment)}
-			result, err := runSimulation(t, sender, frames, map[common.Address][]byte{keystore: createAccount})
-			if !errors.Is(err, tc.want) {
-				t.Fatalf("got %v, want %v", err, tc.want)
-			}
-			if err != nil {
-				return
-			}
-			if _, ok := result.dependencies.keystoreSlots[slot]; !ok {
-				t.Fatal("missing written keystore slot")
-			}
-		})
-	}
-	t.Run("verify frame write", func(t *testing.T) {
-		store := program.New().Sstore(slot, 1).Op(vm.STOP).Bytes()
-		params.KeystoreCodeHash = crypto.Keccak256Hash(store)
-		code := approveCode(program.New().Call(nil, params.KeystoreAddress, 0, 0, 0, 0, 0).Op(vm.POP), types.ApproveExecutionAndPayment)
-		_, err := runSimulation(t, simulationSender, []types.Frame{verifyFrame(types.ApproveExecutionAndPayment)}, map[common.Address][]byte{simulationSender: code, params.KeystoreAddress: store})
+	runtime := approveCode(program.New(), types.ApproveExecutionAndPayment)
+	initcode := program.New().Sstore(slot, 1).ReturnViaCodeCopy(runtime).Bytes()
+
+	t.Run("deploy frame", func(t *testing.T) {
+		deployer := common.HexToAddress("0x4e59b44847b379578588920ca78fbf26c0b4956c")
+		deployerCode := common.FromHex("0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe03601600081602082378035828234f58015156039578182fd5b8082525050506014600cf3")
+		var salt common.Hash
+		sender := crypto.CreateAddress2(deployer, salt, crypto.Keccak256(initcode))
+		data := append(salt.Bytes(), initcode...)
+		frames := []types.Frame{{Mode: types.ModeDefault, Target: &deployer, GasLimits: types.Limits{Execution: 50_000, State: 500_000}, Value: new(uint256.Int), Data: data}, verifyFrame(types.ApproveExecutionAndPayment)}
+		result, err := runSimulation(t, sender, frames, map[common.Address][]byte{deployer: deployerCode})
+		if err != nil {
+			t.Fatalf("deploy frame init code write rejected: %v", err)
+		}
+		if _, ok := result.dependencies.slots[slot]; !ok {
+			t.Fatal("missing written sender slot")
+		}
+	})
+	t.Run("verify frame", func(t *testing.T) {
+		code := approveCode(program.New().Sstore(slot, 1), types.ApproveExecutionAndPayment)
+		_, err := runSimulation(t, simulationSender, []types.Frame{verifyFrame(types.ApproveExecutionAndPayment)}, map[common.Address][]byte{simulationSender: code})
 		if !errors.Is(err, ErrTraceViolation) {
 			t.Fatalf("got %v, want %v", err, ErrTraceViolation)
 		}
