@@ -29,6 +29,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
+	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/holiman/uint256"
 )
@@ -270,6 +271,7 @@ func simulate(config *params.ChainConfig, head *types.Header, statedb *state.Sta
 		// A failed top-level frame already rejects the prefix.
 		OnExit: func(depth int, output []byte, gasUsed uint64, err error, reverted bool) {
 			if depth >= 1 && (errors.Is(err, vm.ErrOutOfGas) || errors.Is(err, vm.ErrCodeStoreOutOfGas)) {
+				log.Debug("Frame prefix nested call out of gas", "depth", depth, "gasUsed", gasUsed, "err", err)
 				reject("out of gas in nested call")
 			}
 		},
