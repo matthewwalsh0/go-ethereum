@@ -248,6 +248,8 @@ func activePrecompiledContracts(rules params.Rules) *PrecompiledContracts {
 	switch {
 	case rules.IsBogota:
 		return &precompiledContractsBogota
+	case rules.IsPQBase && rules.IsOsaka:
+		return &precompiledContractsPQBase
 	case rules.IsOsaka:
 		return &PrecompiledContractsOsaka
 	case rules.IsPrague:
@@ -275,6 +277,8 @@ func ActivePrecompiles(rules params.Rules) []common.Address {
 	switch {
 	case rules.IsBogota:
 		return precompiledAddressesBogota
+	case rules.IsPQBase && rules.IsOsaka:
+		return precompiledAddressesPQBase
 	case rules.IsOsaka:
 		return PrecompiledAddressesOsaka
 	case rules.IsPrague:

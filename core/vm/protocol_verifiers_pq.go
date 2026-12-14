@@ -22,8 +22,8 @@ import (
 
 // Encoding sizes of the PoC post-quantum protocol verifiers.
 const (
-	mldsa44PublicKeySize = 1312
-	mldsa44SignatureSize = 2420
+	mldsa65PublicKeySize = 1952
+	mldsa65SignatureSize = 3309
 
 	slhdsaSHA2128sPublicKeySize = 32
 	slhdsaSHA2128sSignatureSize = 7856

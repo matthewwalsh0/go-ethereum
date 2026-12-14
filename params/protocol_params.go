@@ -49,7 +49,7 @@ const (
 	LeanSphincsSignatureLength = 5646
 
 	// Gas of the PoC protocol verifiers, not part of EIP-8141.
-	MLDSA44VerifierGas        uint64 = 4500
+	MLDSA65VerifierGas        uint64 = 6500
 	SLHDSASHA2128sVerifierGas uint64 = 30000
 
 	MaximumExtraDataSize  uint64 = 32    // Maximum size extra data may be after Genesis.
@@ -279,8 +279,8 @@ var (
 	LeanSphincsVerifierAddress = common.HexToAddress("0x81a3")
 
 	// Claim-only addresses of the PoC protocol verifiers, not part of
-	// EIP-8141: ML-DSA-44 (FIPS 204) and SLH-DSA-SHA2-128s (FIPS 205).
-	MLDSA44VerifierAddress        = common.HexToAddress("0x81a4")
+	// EIP-8141: ML-DSA-65 (FIPS 204) and SLH-DSA-SHA2-128s (FIPS 205).
+	MLDSA65VerifierAddress        = common.HexToAddress("0x81a4")
 	SLHDSASHA2128sVerifierAddress = common.HexToAddress("0x81a5")
 
 	// FrameTxExpiryVerifier is the expiry verifier contract address

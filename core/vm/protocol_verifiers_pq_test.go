@@ -239,7 +239,7 @@ func TestSLHDSASHA2128sVerifier(t *testing.T) {
 
 func TestPQVerifierCalls(t *testing.T) {
 	input := make([]byte, params.FrameTxClaimLength+slhdsaSHA2128sSignatureSize)
-	for _, verifier := range []common.Address{params.MLDSA44VerifierAddress, params.SLHDSASHA2128sVerifierAddress} {
+	for _, verifier := range []common.Address{params.MLDSA65VerifierAddress, params.SLHDSASHA2128sVerifierAddress} {
 		if _, ok := protocolVerifiersBogota[verifier]; !ok {
 			t.Fatalf("%x is not a protocol verifier", verifier)
 		}

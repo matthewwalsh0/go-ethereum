@@ -17,8 +17,8 @@
 // along with the go-ethereum library. If not, see <http://www.gnu.org/licenses/>.
 package vm
 
-// mldsa44Verifier rejects every input: crypto/mldsa needs Go 1.27, so a node
-// built with an older toolchain cannot prove ML-DSA-44 claims.
-func mldsa44Verifier(input []byte) bool {
+// mldsa65Verifier rejects every input: crypto/mldsa needs Go 1.27, so a node
+// built with an older toolchain cannot prove ML-DSA-65 claims.
+func mldsa65Verifier(input []byte) bool {
 	return false
 }

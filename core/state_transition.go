@@ -307,6 +307,10 @@ type Message struct {
 	FrameSigHash common.Hash
 	FrameMaxFee  *uint256.Int
 
+	// Base Transaction fields (type 0x79, "base" PQ mode).
+	BaseTx      *types.BaseTx
+	BaseSigHash common.Hash
+
 	BlobHashes            []common.Hash
 	SetCodeAuthorizations []types.SetCodeAuthorization
 
@@ -417,6 +421,11 @@ func TransactionToMessage(tx *types.Transaction, s types.Signer, baseFee *big.In
 		msg.Value = new(uint256.Int)
 		msg.Data = nil
 		msg.AccessList = nil
+	}
+	if btx := tx.BaseTxData(); btx != nil {
+		msg.BaseTx = btx
+		msg.BaseSigHash = btx.SigningHash(nil)
+		msg.Data = nil
 	}
 	// If baseFee provided, set gasPrice to effectiveGasPrice.
 	if baseFee != nil {
@@ -854,6 +863,14 @@ func (st *stateTransition) execute() (*ExecutionResult, error) {
 		isFrameTx        = msg.Frames != nil
 		contractCreation = msg.To == nil && !isFrameTx
 	)
+	if msg.BaseTx != nil {
+		return st.executeBase(rules)
+	}
+	// In the "base" PQ mode, the Keystore can disable the ECDSA key of an
+	// account. Simulations (no transaction hash) are not restricted.
+	if rules.IsPQBase && !isFrameTx && msg.TxHash != (common.Hash{}) && BaseECDSARevoked(st.state, msg.From) {
+		return nil, fmt.Errorf("%w: address %v", ErrBaseECDSADisabled, msg.From.Hex())
+	}
 	// Validate the message and pre-pay gas.
 	if err := st.preCheck(rules); err != nil {
 		return nil, err
@@ -1111,7 +1128,7 @@ func (st *stateTransition) executeCall(rules params.Rules, value *uint256.Int) (
 			st.haltTopFrame(vm.CALL, st.to(), msg.Data, value)
 			return nil, vm.ErrOutOfGas
 		}
-		if !st.chargeCallRecipientEIP2780(value) {
+		if !st.chargeCallRecipientEIP2780(st.to(), value) {
 			st.state.RevertToSnapshot(snapshot)
 			st.haltTopFrame(vm.CALL, st.to(), msg.Data, value)
 			return nil, vm.ErrOutOfGas
@@ -1220,8 +1237,7 @@ func (st *stateTransition) chargeRuntimeGas(cost vm.GasCosts) bool {
 // Each charge is deducted before the state access it prices is performed:
 // under EIP-7928 every account load is recorded in the block access list, so
 // an access the budget cannot cover must not happen at all.
-func (st *stateTransition) chargeCallRecipientEIP2780(value *uint256.Int) bool {
-	to := *st.msg.To
+func (st *stateTransition) chargeCallRecipientEIP2780(to common.Address, value *uint256.Int) bool {
 
 	// This runs in the topmost frame before any bytecode executes, non-existence
 	// is equivalent with EIP-161-empty, as no preceding operation can leave a
@@ -1458,6 +1474,11 @@ func (st *stateTransition) validateAuthorization(auth *types.SetCodeAuthorizatio
 	}
 	if have := st.state.GetNonce(authority); have != auth.Nonce {
 		return authority, ErrAuthorizationNonceMismatch
+	}
+	// In the "base" PQ mode, an ECDSA key disabled by the Keystore can't
+	// authorize either.
+	if st.evm.GetRules().IsPQBase && BaseECDSARevoked(st.state, authority) {
+		return authority, ErrBaseECDSADisabled
 	}
 	return authority, nil
 }

@@ -1098,6 +1098,17 @@ type RPCTransaction struct {
 	BlobVersionedHashes []common.Hash                `json:"blobVersionedHashes,omitempty"`
 	AuthorizationList   []types.SetCodeAuthorization `json:"authorizationList,omitempty"`
 	Frames              []rpcFrame                   `json:"frames,omitempty"`
+	Sender              *common.Address              `json:"sender,omitempty"`
+	NonceKey            *hexutil.Big                 `json:"nonceKey,omitempty"`
+	ValidAfter          *hexutil.Uint64              `json:"validAfter,omitempty"`
+	ValidBefore         *hexutil.Uint64              `json:"validBefore,omitempty"`
+	AccountChanges      []hexutil.Bytes              `json:"accountChanges,omitempty"`
+	Calls               [][]rpcBaseCall              `json:"calls,omitempty"`
+	Metadata            *hexutil.Bytes               `json:"metadata,omitempty"`
+	Payer               *hexutil.Bytes               `json:"payer,omitempty"`
+	SenderAuth          *hexutil.Bytes               `json:"senderAuth,omitempty"`
+	PayerAuth           *hexutil.Bytes               `json:"payerAuth,omitempty"`
+	Scheme              *hexutil.Uint64              `json:"scheme,omitempty"`
 	V                   *hexutil.Big                 `json:"v"`
 	R                   *hexutil.Big                 `json:"r"`
 	S                   *hexutil.Big                 `json:"s"`
@@ -1113,6 +1124,13 @@ type rpcFrame struct {
 	StateGas     hexutil.Uint64  `json:"stateGas"`
 	Value        *hexutil.Big    `json:"value"`
 	Data         hexutil.Bytes   `json:"data"`
+}
+
+// rpcBaseCall is the JSON-RPC representation of a Base Transaction call.
+type rpcBaseCall struct {
+	To    *common.Address `json:"to"`
+	Value *hexutil.Big    `json:"value"`
+	Data  hexutil.Bytes   `json:"data"`
 }
 
 // rpcFrameReceipt is the JSON-RPC representation of an EIP-8141 frame
@@ -1241,6 +1259,65 @@ func newRPCTransaction(tx *types.Transaction, blockHash common.Hash, blockNumber
 			result.GasPrice = (*hexutil.Big)(tx.GasFeeCap())
 		}
 		result.BlobVersionedHashes = tx.BlobHashes()
+
+	case types.BaseTxType:
+		itx := tx.BaseTxData()
+		result.ChainID = (*hexutil.Big)(tx.ChainId())
+		result.Sender = itx.Sender
+		nonceKey := new(big.Int)
+		if itx.NonceKey != nil {
+			nonceKey = itx.NonceKey.ToBig()
+		}
+		result.NonceKey = (*hexutil.Big)(nonceKey)
+		result.ValidAfter = (*hexutil.Uint64)(&itx.ValidAfter)
+		result.ValidBefore = (*hexutil.Uint64)(&itx.ValidBefore)
+		result.AccountChanges = make([]hexutil.Bytes, len(itx.AccountChanges))
+		for i, change := range itx.AccountChanges {
+			result.AccountChanges[i] = hexutil.Bytes(change)
+		}
+		result.Calls = make([][]rpcBaseCall, len(itx.Calls))
+		for i, phase := range itx.Calls {
+			result.Calls[i] = make([]rpcBaseCall, len(phase))
+			for j, call := range phase {
+				value := new(big.Int)
+				if call.Value != nil {
+					value = call.Value.ToBig()
+				}
+				result.Calls[i][j] = rpcBaseCall{To: call.To, Value: (*hexutil.Big)(value), Data: call.Data}
+			}
+		}
+		result.Metadata = (*hexutil.Bytes)(&itx.Metadata)
+		result.Payer = (*hexutil.Bytes)(&itx.Payer)
+		result.SenderAuth = (*hexutil.Bytes)(&itx.SenderAuth)
+		result.PayerAuth = (*hexutil.Bytes)(&itx.PayerAuth)
+		result.GasFeeCap = (*hexutil.Big)(tx.GasFeeCap())
+		result.GasTipCap = (*hexutil.Big)(tx.GasTipCap())
+		if baseFee != nil && blockHash != (common.Hash{}) {
+			result.GasPrice = (*hexutil.Big)(effectiveGasPrice(tx, baseFee))
+		} else {
+			result.GasPrice = (*hexutil.Big)(tx.GasFeeCap())
+		}
+
+	case types.MonadTxType:
+		itx := tx.MonadTxData()
+		al := tx.AccessList()
+		if itx.HasAccessList {
+			result.Accesses = &al
+		}
+		result.ChainID = (*hexutil.Big)(tx.ChainId())
+		if itx.IsFlex() {
+			scheme := hexutil.Uint64(itx.Flex.Scheme)
+			result.Scheme = &scheme
+		}
+		yparity := hexutil.Uint64(v.Sign())
+		result.YParity = &yparity
+		result.GasFeeCap = (*hexutil.Big)(tx.GasFeeCap())
+		result.GasTipCap = (*hexutil.Big)(tx.GasTipCap())
+		if baseFee != nil && blockHash != (common.Hash{}) {
+			result.GasPrice = (*hexutil.Big)(effectiveGasPrice(tx, baseFee))
+		} else {
+			result.GasPrice = (*hexutil.Big)(tx.GasFeeCap())
+		}
 	}
 	return result
 }

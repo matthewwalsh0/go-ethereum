@@ -44,6 +44,7 @@ type ValidationOptions struct {
 	Config *params.ChainConfig // Chain configuration to selectively validate based on current fork rules
 
 	Accept       uint8    // Bitmap of transaction types that should be accepted for the calling pool
+	AcceptPQ     bool     // Whether the transaction type of the chain's PQ mode (0x79 or 0x40) is accepted
 	MaxSize      uint64   // Maximum size of a transaction that the caller can meaningfully handle
 	MaxBlobCount int      // Maximum number of blobs allowed per transaction
 	MinTip       *big.Int // Minimum gas tip needed to allow a transaction into the caller pool
@@ -62,8 +63,19 @@ type ValidationFunction func(tx *types.Transaction, head *types.Header, signer t
 // rules without duplicating code and running the risk of missed updates.
 func ValidateTransaction(tx *types.Transaction, head *types.Header, signer types.Signer, opts *ValidationOptions) error {
 	// Ensure transactions not implemented by the calling pool are rejected
-	if opts.Accept&(1<<tx.Type()) == 0 {
-		return fmt.Errorf("%w: tx type %v not supported by this pool", core.ErrTxTypeNotSupported, tx.Type())
+	switch tx.Type() {
+	case types.BaseTxType:
+		if !opts.AcceptPQ || !opts.Config.IsPQBase() {
+			return fmt.Errorf("%w: tx type %v not supported by this pool", core.ErrTxTypeNotSupported, tx.Type())
+		}
+	case types.MonadTxType:
+		if !opts.AcceptPQ || !opts.Config.IsPQMonad() {
+			return fmt.Errorf("%w: tx type %v not supported by this pool", core.ErrTxTypeNotSupported, tx.Type())
+		}
+	default:
+		if tx.Type() >= 8 || opts.Accept&(1<<tx.Type()) == 0 {
+			return fmt.Errorf("%w: tx type %v not supported by this pool", core.ErrTxTypeNotSupported, tx.Type())
+		}
 	}
 	// Before performing any expensive validations, sanity check that the tx is
 	// smaller than the maximum limit the pool can meaningfully handle
@@ -150,9 +162,15 @@ func ValidateTransaction(tx *types.Transaction, head *types.Header, signer types
 	}
 	// Ensure the transaction has more gas than the bare minimum needed to cover
 	// the transaction metadata.
-	if tx.Type() == types.FrameTxType {
+	switch {
+	case tx.Type() == types.FrameTxType:
 		_, _, err = core.CheckFrameTxIntrinsicGas(tx.Frames(), from, tx.Gas(), rules)
-	} else {
+	case tx.Type() == types.BaseTxType:
+		// The sender_auth cost is checked against the state by the pool.
+		if intrinsic := core.BaseTxStaticIntrinsicGas(tx.BaseTxData(), from); tx.Gas() < intrinsic {
+			err = fmt.Errorf("%w: have %d, want %d", core.ErrIntrinsicGas, tx.Gas(), intrinsic)
+		}
+	default:
 		_, _, err = core.CheckIntrinsicGas(tx.Data(), tx.AccessList(), tx.SetCodeAuthorizations(), from, tx.To(), value, tx.Gas(), rules, false)
 	}
 	if err != nil {

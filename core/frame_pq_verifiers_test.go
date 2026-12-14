@@ -36,11 +36,11 @@ import (
 )
 
 // TestFramePQVerifiers runs frame transactions authorized by the PoC
-// ML-DSA-44 and SLH-DSA-SHA2-128s protocol verifiers: a proof frame proves
+// ML-DSA-65 and SLH-DSA-SHA2-128s protocol verifiers: a proof frame proves
 // the post-quantum key signed the canonical signature hash, and the sender's
 // VERIFY code approves if HASCLAIM finds that claim.
 func TestFramePQVerifiers(t *testing.T) {
-	mlsk, err := mldsa.NewPrivateKey(mldsa.MLDSA44(), bytes.Repeat([]byte{0x42}, 32))
+	mlsk, err := mldsa.NewPrivateKey(mldsa.MLDSA65(), bytes.Repeat([]byte{0x42}, 32))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,8 +61,8 @@ func TestFramePQVerifiers(t *testing.T) {
 		sign func(msg []byte) []byte
 	}{
 		{
-			name: "ML-DSA-44", verifier: params.MLDSA44VerifierAddress, gas: params.MLDSA44VerifierGas,
-			key: crypto.Keccak256(mlpk), proofSize: 1312 + 2420,
+			name: "ML-DSA-65", verifier: params.MLDSA65VerifierAddress, gas: params.MLDSA65VerifierGas,
+			key: crypto.Keccak256(mlpk), proofSize: 1952 + 3309,
 			sign: func(msg []byte) []byte {
 				sig, err := mlsk.Sign(nil, msg, nil)
 				if err != nil {

@@ -31,14 +31,14 @@ import (
 )
 
 // TestVerifyPQProtocolClaims checks that the stateless admission check
-// evaluates the PoC ML-DSA-44 and SLH-DSA-SHA2-128s protocol verifiers.
+// evaluates the PoC ML-DSA-65 and SLH-DSA-SHA2-128s protocol verifiers.
 func TestVerifyPQProtocolClaims(t *testing.T) {
 	var (
 		sender  = common.HexToAddress("0x1234")
 		sigHash = common.Hash{0x51}
 		rules   = params.Rules{IsBogota: true}
 	)
-	mlsk, err := mldsa.NewPrivateKey(mldsa.MLDSA44(), bytes.Repeat([]byte{0x42}, 32))
+	mlsk, err := mldsa.NewPrivateKey(mldsa.MLDSA65(), bytes.Repeat([]byte{0x42}, 32))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,12 +61,12 @@ func TestVerifyPQProtocolClaims(t *testing.T) {
 		data := bytes.Join([][]byte{key, make([]byte, 32), proof}, nil)
 		return types.Frame{Mode: types.ModeProof, Target: &verifier, GasLimits: types.Limits{Execution: params.WarmAccountAccessAmsterdam + gas}, Data: data}
 	}
-	ml := proofFrame(params.MLDSA44VerifierAddress, params.MLDSA44VerifierGas, crypto.Keccak256(mlpk), append(bytes.Clone(mlpk), mlsig...))
+	ml := proofFrame(params.MLDSA65VerifierAddress, params.MLDSA65VerifierGas, crypto.Keccak256(mlpk), append(bytes.Clone(mlpk), mlsig...))
 	sl := proofFrame(params.SLHDSASHA2128sVerifierAddress, params.SLHDSASHA2128sVerifierGas, slpk, slsig)
 	if err := verifyProtocolClaims([]types.Frame{ml, sl}, sender, sigHash, rules); err != nil {
 		t.Fatalf("valid claims rejected: %v", err)
 	}
-	for name, frame := range map[string]types.Frame{"ML-DSA-44": ml, "SLH-DSA-SHA2-128s": sl} {
+	for name, frame := range map[string]types.Frame{"ML-DSA-65": ml, "SLH-DSA-SHA2-128s": sl} {
 		bad := frame
 		bad.Data = bytes.Clone(frame.Data)
 		bad.Data[len(bad.Data)-1] ^= 0xff

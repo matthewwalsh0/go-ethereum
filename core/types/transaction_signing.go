@@ -58,7 +58,24 @@ func MakeSigner(config *params.ChainConfig, blockNumber *big.Int, blockTime uint
 	default:
 		signer = FrontierSigner{}
 	}
-	return signer
+	return withPQMode(config, signer)
+}
+
+// withPQMode enables the transaction type of a post-quantum devnet emulation
+// mode on a modern signer.
+func withPQMode(config *params.ChainConfig, signer Signer) Signer {
+	modern, ok := signer.(*modernSigner)
+	if !ok || config.PQMode == "" {
+		return signer
+	}
+	cpy := *modern
+	switch {
+	case config.IsPQBase():
+		cpy.txtypes.set(BaseTxType)
+	case config.IsPQMonad():
+		cpy.txtypes.set(MonadTxType)
+	}
+	return &cpy
 }
 
 // LatestSigner returns the 'most permissive' Signer available for the given chain
@@ -90,7 +107,7 @@ func LatestSigner(config *params.ChainConfig) Signer {
 	} else {
 		signer = HomesteadSigner{}
 	}
-	return signer
+	return withPQMode(config, signer)
 }
 
 // LatestSignerForChainID returns the 'most permissive' Signer available. Specifically,
@@ -278,6 +295,28 @@ func (s *modernSigner) Sender(tx *Transaction) (common.Address, error) {
 		}
 		return *sender, nil
 	}
+	switch inner := tx.inner.(type) {
+	case *BaseTx:
+		// The sender is named in the transaction; sender_auth is checked
+		// against the Keystore during validation and state transition.
+		if inner.Sender == nil {
+			return common.Address{}, ErrBaseTxSender
+		}
+		return *inner.Sender, nil
+	case *MonadTx:
+		if inner.IsFlex() {
+			return inner.VerifyFlex()
+		}
+		V, R, S := inner.rawSignatureValues()
+		from, err := recoverPlain(s.Hash(tx), R, S, new(big.Int).Add(V, big.NewInt(27)), true)
+		if err != nil {
+			return common.Address{}, err
+		}
+		if inner.Sender != nil && *inner.Sender != from {
+			return common.Address{}, ErrMonadSenderMismatch
+		}
+		return from, nil
+	}
 	// 'modern' txs are defined to use 0 and 1 as their recovery
 	// id, add 27 to become equivalent to unprotected Homestead signatures.
 	V, R, S := tx.RawSignatureValues()
@@ -295,6 +334,9 @@ func (s *modernSigner) SignatureValues(tx *Transaction, sig []byte) (R, S, V *bi
 	}
 	if tt == FrameTxType {
 		return nil, nil, nil, errors.New("frame transactions cannot be signed with ECDSA")
+	}
+	if tt == BaseTxType {
+		return nil, nil, nil, errors.New("base transactions are authenticated by sender_auth")
 	}
 	// Check that chain ID of tx matches the signer. We also accept ID zero here,
 	// because it indicates that the chain ID was not specified in the tx.

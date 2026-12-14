@@ -26,12 +26,12 @@ import (
 	"github.com/ethereum/go-ethereum/params"
 )
 
-func TestMLDSA44Verifier(t *testing.T) {
-	v := protocolVerifiersBogota[params.MLDSA44VerifierAddress]
-	if v.Gas != 4500 {
-		t.Fatalf("gas %d, want 4500", v.Gas)
+func TestMLDSA65Verifier(t *testing.T) {
+	v := protocolVerifiersBogota[params.MLDSA65VerifierAddress]
+	if v.Gas != 6500 {
+		t.Fatalf("gas %d, want 6500", v.Gas)
 	}
-	sk, err := mldsa.NewPrivateKey(mldsa.MLDSA44(), bytes.Repeat([]byte{0x42}, 32))
+	sk, err := mldsa.NewPrivateKey(mldsa.MLDSA65(), bytes.Repeat([]byte{0x42}, 32))
 	if err != nil {
 		t.Fatal(err)
 	}

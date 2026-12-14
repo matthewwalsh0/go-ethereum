@@ -25,21 +25,21 @@ import (
 	"github.com/ethereum/go-ethereum/params"
 )
 
-// mldsa44Verifier implements the PoC ML-DSA-44 (FIPS 204) protocol verifier:
-// it reports whether proof, pk (1312 bytes) || sig (2420 bytes), is a valid
-// ML-DSA-44 signature of msg, with an empty context string, under the public
+// mldsa65Verifier implements the PoC ML-DSA-65 (FIPS 204) protocol verifier:
+// it reports whether proof, pk (1952 bytes) || sig (3309 bytes), is a valid
+// ML-DSA-65 signature of msg, with an empty context string, under the public
 // key pk whose keccak256 hash is key.
-func mldsa44Verifier(input []byte) bool {
-	if len(input) != params.FrameTxClaimLength+mldsa44PublicKeySize+mldsa44SignatureSize {
+func mldsa65Verifier(input []byte) bool {
+	if len(input) != params.FrameTxClaimLength+mldsa65PublicKeySize+mldsa65SignatureSize {
 		return false
 	}
-	pkBytes := input[params.FrameTxClaimLength : params.FrameTxClaimLength+mldsa44PublicKeySize]
+	pkBytes := input[params.FrameTxClaimLength : params.FrameTxClaimLength+mldsa65PublicKeySize]
 	if !bytes.Equal(input[:32], crypto.Keccak256(pkBytes)) {
 		return false
 	}
-	pk, err := mldsa.NewPublicKey(mldsa.MLDSA44(), pkBytes)
+	pk, err := mldsa.NewPublicKey(mldsa.MLDSA65(), pkBytes)
 	if err != nil {
 		return false
 	}
-	return mldsa.Verify(pk, input[32:64], input[params.FrameTxClaimLength+mldsa44PublicKeySize:], nil) == nil
+	return mldsa.Verify(pk, input[32:64], input[params.FrameTxClaimLength+mldsa65PublicKeySize:], nil) == nil
 }

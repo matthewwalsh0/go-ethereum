@@ -42,7 +42,7 @@ var protocolVerifiersBogota = map[common.Address]ProtocolVerifier{
 	params.LeanSphincsVerifierAddress: {Gas: params.LeanSphincsVerifierGas, Verify: leanSphincsVerifier},
 
 	// PoC protocol verifiers, not part of EIP-8141.
-	params.MLDSA44VerifierAddress:        {Gas: params.MLDSA44VerifierGas, Verify: mldsa44Verifier},
+	params.MLDSA65VerifierAddress:        {Gas: params.MLDSA65VerifierGas, Verify: mldsa65Verifier},
 	params.SLHDSASHA2128sVerifierAddress: {Gas: params.SLHDSASHA2128sVerifierGas, Verify: slhdsaSHA2128sVerifier},
 }
 
