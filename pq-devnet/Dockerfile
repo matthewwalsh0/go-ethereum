@@ -76,6 +76,8 @@ for chain in ${PQ_CHAINS//,/ }; do
   wait $geth || true
   cp /tmp/contracts-$chain.txt /snapshot/$chain/contracts.txt
   cat /proc/sys/kernel/random/uuid > /snapshot/$chain/id
+  # geth creates the data directory for its user only, but installs read contracts.txt as the host user.
+  chmod 755 /snapshot/$chain
 done
 EOF
 
