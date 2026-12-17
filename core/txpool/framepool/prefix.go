@@ -28,11 +28,13 @@ import (
 )
 
 // Public-mempool policy limits from EIP-8141 (not consensus parameters).
-// MaxVerifyGas is raised from EIP-8141's 200,000 so a leanSPHINCS account can
-// deploy itself and verify in the same transaction on the PoC devnet.
+// MaxVerifyGas and MaxVerifyStateGas are raised from EIP-8141's 200,000 and
+// 500,000 so a leanSPHINCS account can deploy itself and verify in the same
+// transaction on the PoC devnet, as frames don't spill state gas into
+// execution gas.
 const (
 	MaxVerifyGas                            uint64 = 1_000_000
-	MaxVerifyStateGas                       uint64 = 500_000
+	MaxVerifyStateGas                       uint64 = 1_000_000
 	MaxPendingTxsUsingNonCanonicalPaymaster        = 1
 )
 
