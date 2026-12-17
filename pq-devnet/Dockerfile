@@ -7,10 +7,8 @@
 # To use local checkouts rather than the GitHub branches, add --build-context delegation-framework=<path> or
 # --build-context frame-scan=<path>. To build geth from another checkout (e.g. a pure upstream hegota-devnet-0 worktree)
 # while keeping these pq-devnet files, add --build-context geth-src=<path>.
-# PQ_ALGORITHMS selects the PQ algorithms whose authenticators are deployed, e.g. --build-arg PQ_ALGORITHMS=leanSPHINCS
-# (default leanSPHINCS,ML-DSA-65,SLH-DSA-SHA2-128s); contracts.txt lists only the deployed contracts.
 # PQ_CHAINS selects the chains (default frame,base,monad): frame is the hegota devnet (chain ID 1337), base emulates
-# Base with EIP-8130 transactions (84531337) and monad emulates Monad with type 0x40 transactions (20143). Use
+# Base with Base transactions authenticated by the account's lean-account signers (84531337) and monad emulates Monad with type 0x40 transactions (20143). Use
 # --build-arg PQ_CHAINS=frame with a geth-src that lacks the Base and Monad modes.
 #
 # Run:
@@ -48,7 +46,6 @@ COPY --from=geth /out/native/geth /usr/local/bin/geth
 COPY pq-devnet/start.sh pq-devnet/genesis*.json /pq-devnet/
 COPY --from=delegation-framework / /delegation-framework
 WORKDIR /delegation-framework
-ARG PQ_ALGORITHMS=leanSPHINCS,ML-DSA-65,SLH-DSA-SHA2-128s
 ARG PQ_CHAINS=frame,base,monad
 RUN <<'EOF'
 #!/usr/bin/env bash
@@ -69,11 +66,11 @@ for chain in ${PQ_CHAINS//,/ }; do
   for _ in $(seq 1 60); do (( $(cast block-number --rpc-url http://127.0.0.1:$rpc) > 0 )) && break; sleep 1; done
   : > /tmp/deploy-$chain.log
   if [[ -n "$deploy" ]]; then
-    RPC=http://127.0.0.1:$rpc PQ_ALGORITHMS="$PQ_ALGORITHMS" bash $deploy 2> /tmp/deploy-$chain.log ||
+    RPC=http://127.0.0.1:$rpc bash $deploy 2> /tmp/deploy-$chain.log ||
       { cat /tmp/deploy-$chain.log /tmp/geth-$chain.log; exit 1; }
     cat /tmp/deploy-$chain.log
   fi
-  # Only the "<name> <address>" lines; other messages, such as skipped algorithms, stay in the build log.
+  # Only the "<name> <address>" lines; other messages stay in the build log.
   grep -E '^[A-Za-z0-9_.-]+ 0x[0-9a-fA-F]{40}$' /tmp/deploy-$chain.log > /tmp/contracts-$chain.txt || true
   kill -INT $geth
   wait $geth || true
@@ -94,10 +91,9 @@ COPY --from=geth /out/target/geth /usr/local/bin/geth
 COPY --from=explorer /frame-scan /frame-scan
 COPY --from=contracts /snapshot /snapshot
 COPY pq-devnet/start.sh pq-devnet/genesis*.json pq-devnet/entrypoint.mjs /pq-devnet/
-# The algorithms and chains selected at build time, for images built on this one.
-ARG PQ_ALGORITHMS=leanSPHINCS,ML-DSA-65,SLH-DSA-SHA2-128s
+# The chains selected at build time, for images built on this one.
 ARG PQ_CHAINS=frame,base,monad
-ENV PQ_ALGORITHMS=$PQ_ALGORITHMS PQ_CHAINS=$PQ_CHAINS
+ENV PQ_CHAINS=$PQ_CHAINS
 VOLUME /data
 EXPOSE 8545-8547 8780-8782
 ENTRYPOINT ["node", "/pq-devnet/entrypoint.mjs"]

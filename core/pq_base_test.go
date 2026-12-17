@@ -17,6 +17,7 @@
 package core
 
 import (
+	"bytes"
 	"errors"
 	"math/big"
 	"testing"
@@ -25,15 +26,15 @@ import (
 	"github.com/ethereum/go-ethereum/core/state"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/holiman/uint256"
 )
 
 var (
-	// mockKeystoreAccept returns actorId 1 and scope 0 for any input.
-	mockKeystoreAccept = common.FromHex("0x600160005260406000f3")
-	// mockKeystoreReject reverts on any input.
-	mockKeystoreReject = common.FromHex("0x60006000fd")
+	// mockVerifierAccept returns the ERC-7913 verify magic value for any input.
+	mockVerifierAccept = common.FromHex("0x63024ad31860e01b5f5260205ff3")
+	mockVerifierAddr   = common.HexToAddress("0xc0")
 	// revertingCode reverts on any call.
 	revertingCode = common.FromHex("0x60006000fd")
 )
@@ -68,8 +69,23 @@ func baseTx(calls [][]types.BaseCall) *types.BaseTx {
 		GasFeeCap:  new(big.Int),
 		Gas:        1_000_000,
 		Calls:      calls,
-		SenderAuth: append(common.Address{19: 0xaa}.Bytes(), make([]byte, 8)...),
+		SenderAuth: append(sender.Bytes(), 0x00, 0x01, 0xff),
 	}
+}
+
+// leanSender returns the sender's account with one lean-account signer of
+// the mock verifier and the 1-byte key 0x11 in its storage.
+func leanSender(storage map[common.Hash]common.Hash) types.Account {
+	base := new(big.Int).SetBytes(crypto.Keccak256(BaseSignerStorage.Bytes()))
+	all := map[common.Hash]common.Hash{
+		BaseSignerStorage:                             common.BigToHash(common.Big1),
+		common.BigToHash(base):                        common.BytesToHash(mockVerifierAddr.Bytes()),
+		common.BigToHash(base.Add(base, common.Big1)): {0: 0x11, 31: 2},
+	}
+	for k, v := range storage {
+		all[k] = v
+	}
+	return types.Account{Balance: big.NewInt(1e18), Storage: all}
 }
 
 // TestPQBaseTxPhases checks that the phases of a Base Transaction run in
@@ -79,8 +95,9 @@ func TestPQBaseTxPhases(t *testing.T) {
 	a := common.HexToAddress("0xa0")
 	r := common.HexToAddress("0xb0")
 	sdb := mkState(senderAlloc(types.GenesisAlloc{
-		BaseKeystoreAddress: {Code: mockKeystoreAccept},
-		r:                   {Code: revertingCode},
+		senderAddr:       leanSender(nil),
+		mockVerifierAddr: {Code: mockVerifierAccept},
+		r:                {Code: revertingCode},
 	}))
 	tx := types.NewTx(baseTx([][]types.BaseCall{
 		{{To: &a, Value: uint256.NewInt(5)}},
@@ -104,14 +121,74 @@ func TestPQBaseTxPhases(t *testing.T) {
 	}
 }
 
-// TestPQBaseTxAuthRejected checks that a Keystore rejection invalidates the
-// transaction.
+// TestPQBaseTxAuthRejected checks that a verifier rejection, a malformed
+// signature list, an account without signers and an unknown authenticator
+// invalidate the transaction.
 func TestPQBaseTxAuthRejected(t *testing.T) {
 	a := common.HexToAddress("0xa0")
-	sdb := mkState(senderAlloc(types.GenesisAlloc{BaseKeystoreAddress: {Code: mockKeystoreReject}}))
-	tx := types.NewTx(baseTx([][]types.BaseCall{{{To: &a, Value: uint256.NewInt(5)}}}))
-	if _, err := applyPQBase(t, sdb, tx, 0); !errors.Is(err, ErrBaseTxAuth) {
-		t.Fatalf("err = %v, want %v", err, ErrBaseTxAuth)
+	for name, tc := range map[string]struct {
+		alloc types.GenesisAlloc
+		auth  []byte
+	}{
+		"verifier reverts": {types.GenesisAlloc{senderAddr: leanSender(nil), mockVerifierAddr: {Code: revertingCode}}, nil},
+		"trailing bytes":   {types.GenesisAlloc{senderAddr: leanSender(nil), mockVerifierAddr: {Code: mockVerifierAccept}}, append(senderAddr.Bytes(), 0x00, 0x01, 0xff, 0x00)},
+		"short signature":  {types.GenesisAlloc{senderAddr: leanSender(nil), mockVerifierAddr: {Code: mockVerifierAccept}}, append(senderAddr.Bytes(), 0x00, 0x02, 0xff)},
+		"no signers":       {types.GenesisAlloc{mockVerifierAddr: {Code: mockVerifierAccept}}, nil},
+		"other account":    {types.GenesisAlloc{senderAddr: leanSender(nil), mockVerifierAddr: {Code: mockVerifierAccept}}, append(a.Bytes(), 0x00, 0x01, 0xff)},
+		"wrong k1 signer":  {types.GenesisAlloc{}, append(BaseK1Authenticator.Bytes(), make([]byte, 65)...)},
+	} {
+		sdb := mkState(senderAlloc(tc.alloc))
+		btx := baseTx([][]types.BaseCall{{{To: &a, Value: uint256.NewInt(5)}}})
+		if tc.auth != nil {
+			btx.SenderAuth = tc.auth
+		}
+		if _, err := applyPQBase(t, sdb, types.NewTx(btx), 0); !errors.Is(err, ErrBaseTxAuth) {
+			t.Fatalf("%s: err = %v, want %v", name, err, ErrBaseTxAuth)
+		}
+	}
+}
+
+// TestPQBaseTxK1Auth checks the native secp256k1 authenticator, rejected once
+// the sender's ECDSA key is disabled.
+func TestPQBaseTxK1Auth(t *testing.T) {
+	a := common.HexToAddress("0xa0")
+	cfg := pqBaseConfig()
+	sign := func() *types.Transaction {
+		btx := baseTx([][]types.BaseCall{{{To: &a, Value: uint256.NewInt(5)}}})
+		sig, err := crypto.Sign(btx.SigningHash(cfg.ChainID).Bytes(), senderKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sig[64] += 27
+		btx.SenderAuth = append(BaseK1Authenticator.Bytes(), sig...)
+		return types.NewTx(btx)
+	}
+	sdb := mkState(senderAlloc(nil))
+	if _, err := applyPQBase(t, sdb, sign(), 0); err != nil {
+		t.Fatalf("k1: %v", err)
+	}
+	disabled := leanSender(map[common.Hash]common.Hash{BasePQStorage: common.BigToHash(common.Big1)})
+	disabled.Code = append(common.CopyBytes(types.EIP7702DelegationPrefix), BasePQLeanDeleGator.Bytes()...)
+	sdb = mkState(senderAlloc(types.GenesisAlloc{senderAddr: disabled}))
+	if _, err := applyPQBase(t, sdb, sign(), 0); !errors.Is(err, ErrBaseECDSADisabled) {
+		t.Fatalf("err = %v, want %v", err, ErrBaseECDSADisabled)
+	}
+}
+
+// TestPQBaseSigners checks the decoding of a long-form signer key.
+func TestPQBaseSigners(t *testing.T) {
+	key := crypto.Keccak256([]byte("key"))
+	base := new(big.Int).SetBytes(crypto.Keccak256(BaseSignerStorage.Bytes()))
+	keySlot := common.BigToHash(new(big.Int).Add(base, common.Big1))
+	sdb := mkState(types.GenesisAlloc{senderAddr: {Balance: common.Big1, Storage: map[common.Hash]common.Hash{
+		BaseSignerStorage:                     common.BigToHash(common.Big1),
+		common.BigToHash(base):                common.BytesToHash(mockVerifierAddr.Bytes()),
+		keySlot:                               common.BigToHash(big.NewInt(65)),
+		crypto.Keccak256Hash(keySlot.Bytes()): common.BytesToHash(key),
+	}}})
+	signers := BaseSigners(sdb, senderAddr)
+	if len(signers) != 1 || signers[0].Verifier != mockVerifierAddr || !bytes.Equal(signers[0].Key, key) {
+		t.Fatalf("signers = %+v", signers)
 	}
 }
 
@@ -135,17 +212,19 @@ func TestPQBaseTxWindow(t *testing.T) {
 	}
 }
 
-// TestPQBaseECDSARevoked checks that a Keystore-revoked ECDSA key can't send
-// a transaction, while simulations are not restricted.
+// TestPQBaseECDSARevoked checks that a PQLeanDeleGator delegation with the
+// ECDSA-disabled flag can't send a transaction, while simulations are not
+// restricted, and that the flag of another delegation is ignored.
 func TestPQBaseECDSARevoked(t *testing.T) {
 	a := common.HexToAddress("0xa0")
-	var flags common.Hash
-	flags[15] = 0x01
-	sdb := mkState(senderAlloc(types.GenesisAlloc{
-		BaseKeystoreAddress: {Code: mockKeystoreAccept, Storage: map[common.Hash]common.Hash{
-			BaseKeystoreAccountStateSlot(senderAddr): flags,
-		}},
-	}))
+	disabled := leanSender(map[common.Hash]common.Hash{BasePQStorage: common.BigToHash(common.Big1)})
+	disabled.Code = append(common.CopyBytes(types.EIP7702DelegationPrefix), BasePQLeanDeleGator.Bytes()...)
+	other := disabled
+	other.Code = append(common.CopyBytes(types.EIP7702DelegationPrefix), a.Bytes()...)
+	if BaseECDSARevoked(mkState(types.GenesisAlloc{senderAddr: other}), senderAddr) {
+		t.Fatal("flag of another delegation honoured")
+	}
+	sdb := mkState(senderAlloc(types.GenesisAlloc{senderAddr: disabled}))
 	cfg := pqBaseConfig()
 	tx := types.MustSignNewTx(senderKey, types.LatestSigner(cfg), &types.DynamicFeeTx{
 		ChainID: cfg.ChainID, To: &a, Gas: 100_000, GasFeeCap: new(big.Int), GasTipCap: new(big.Int),

@@ -5,8 +5,8 @@
 // message, and start from its own chains by setting PQ_DEVNET_SNAPSHOT to a directory with a <chain>/ directory per
 // chain (a directory with the id file directly in it is taken as the frame chain alone, as in older images).
 //
-// contracts.txt lists only the contracts deployed into the snapshot: the authenticators of the PQ algorithms not selected
-// with PQ_ALGORITHMS at build time, or whose protocol verifier the geth build lacks, are absent. Monad has none.
+// contracts.txt lists the contracts deployed into the snapshot, the same PQ Lean DeleGator contracts at the same addresses
+// on the frame and Base chains. Monad has none.
 //
 // Env: PUBLIC_RPC_URL and PUBLIC_EXPLORER_URL (frame), PUBLIC_BASE_RPC_URL, PUBLIC_BASE_EXPLORER_URL,
 // PUBLIC_MONAD_RPC_URL and PUBLIC_MONAD_EXPLORER_URL, the URLs printed for the host (default the standard ports).
@@ -14,11 +14,11 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 
 const DATA = '/data';
-const AUTHENTICATORS = ['LeanSPHINCSAuthenticator', 'MLDSA65Authenticator', 'SLHDSAAuthenticator'];
+const VERIFIERS = ['LeanSphincsVerifier', 'PQVerifier.ML-DSA-65', 'PQVerifier.SLH-DSA-SHA2-128s'];
 const CHAINS = {
   base: {
     authrpcPort: 8552,
-    authenticators: AUTHENTICATORS,
+    verifiers: VERIFIERS,
     chainId: 84531337,
     explorerPort: 8781,
     genesis: 'genesis-base.json',
@@ -30,7 +30,7 @@ const CHAINS = {
   },
   frame: {
     authrpcPort: 8551,
-    authenticators: AUTHENTICATORS,
+    verifiers: VERIFIERS,
     chainId: 1337,
     explorerPort: 8780,
     genesis: 'genesis.json',
@@ -42,7 +42,7 @@ const CHAINS = {
   },
   monad: {
     authrpcPort: 8553,
-    authenticators: [],
+    verifiers: [],
     chainId: 20143,
     explorerPort: 8782,
     genesis: 'genesis-monad.json',
@@ -53,7 +53,6 @@ const CHAINS = {
     rpcPort: 8547,
   },
 };
-const KEYSTORE = '0x813012Bd8D971928475235BBac6F0488c4A100AC';
 const SELECTED = (process.env.PQ_CHAINS ?? 'frame').split(',').map((chain) => chain.trim()).filter(Boolean);
 const SNAPSHOT = process.env.PQ_DEVNET_SNAPSHOT ?? '/snapshot';
 
@@ -127,7 +126,7 @@ async function main() {
       contracts.set(name, address);
       tick(`${config.name}: ${name} deployed at ${address}`);
     }
-    for (const name of config.authenticators.filter((name) => !contracts.has(name))) {
+    for (const name of config.verifiers.filter((name) => !contracts.has(name))) {
       console.log(`! ${config.name}: ${name} not deployed on this devnet, its algorithm is unsupported`);
     }
 
@@ -139,10 +138,10 @@ async function main() {
     });
     await waitFor(`${config.name} Frame Scan`, async () => (await get(explorer, '/api/home')).chainId === config.chainId);
     tick(`${config.name}: Frame Scan serving the devnet`);
-    const keystore = contracts.get('Keystore') ?? (chain === 'monad' ? null : KEYSTORE);
-    if (keystore) {
-      if (!(await get(explorer, `/api/address/${keystore}`)).code?.startsWith('0x6')) {
-        throw new Error(`${config.name}: Frame Scan cannot read the Keystore contract`);
+    const delegator = contracts.get('PQLeanDeleGator');
+    if (delegator) {
+      if (!(await get(explorer, `/api/address/${delegator}`)).code?.startsWith('0x6')) {
+        throw new Error(`${config.name}: Frame Scan cannot read the PQLeanDeleGator contract`);
       }
       tick(`${config.name}: Frame Scan reads the contracts`);
     }

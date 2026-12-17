@@ -866,7 +866,7 @@ func (st *stateTransition) execute() (*ExecutionResult, error) {
 	if msg.BaseTx != nil {
 		return st.executeBase(rules)
 	}
-	// In the "base" PQ mode, the Keystore can disable the ECDSA key of an
+	// In the "base" PQ mode, a PQLeanDeleGator flag can disable the ECDSA key of an
 	// account. Simulations (no transaction hash) are not restricted.
 	if rules.IsPQBase && !isFrameTx && msg.TxHash != (common.Hash{}) && BaseECDSARevoked(st.state, msg.From) {
 		return nil, fmt.Errorf("%w: address %v", ErrBaseECDSADisabled, msg.From.Hex())
@@ -1475,7 +1475,7 @@ func (st *stateTransition) validateAuthorization(auth *types.SetCodeAuthorizatio
 	if have := st.state.GetNonce(authority); have != auth.Nonce {
 		return authority, ErrAuthorizationNonceMismatch
 	}
-	// In the "base" PQ mode, an ECDSA key disabled by the Keystore can't
+	// In the "base" PQ mode, a disabled ECDSA key can't
 	// authorize either.
 	if st.evm.GetRules().IsPQBase && BaseECDSARevoked(st.state, authority) {
 		return authority, ErrBaseECDSADisabled

@@ -353,7 +353,8 @@ type ChainConfig struct {
 	BlobScheduleConfig *BlobScheduleConfig `json:"blobSchedule,omitempty"`
 
 	// PQMode selects a post-quantum devnet emulation mode: "" (none), "base"
-	// (EIP-8130 subset, tx type 0x79) or "monad" (type 0x40 flex auth).
+	// (EIP-8130 subset, tx type 0x79), "monad" (type 0x40 flex auth) or
+	// "frame" (EIP-8141 with the PQ verifiers also as callable precompiles).
 	PQMode string `json:"pqMode,omitempty"`
 }
 
@@ -361,10 +362,15 @@ type ChainConfig struct {
 const (
 	PQModeBase  = "base"
 	PQModeMonad = "monad"
+	PQModeFrame = "frame"
 )
 
 // IsPQBase reports whether the chain emulates Base's EIP-8130 subset.
 func (c *ChainConfig) IsPQBase() bool { return c != nil && c.PQMode == PQModeBase }
+
+// IsPQFrame reports whether the chain adds callable PQ verifier precompiles
+// to EIP-8141 frame transactions.
+func (c *ChainConfig) IsPQFrame() bool { return c != nil && c.PQMode == PQModeFrame }
 
 // IsPQMonad reports whether the chain emulates Monad's type 0x40 transactions.
 func (c *ChainConfig) IsPQMonad() bool { return c != nil && c.PQMode == PQModeMonad }
@@ -826,7 +832,7 @@ func (c *ChainConfig) CheckCompatible(newcfg *ChainConfig, height uint64, time u
 // to guarantee that forks can be implemented in a different order than on official networks
 func (c *ChainConfig) CheckConfigForkOrder() error {
 	switch c.PQMode {
-	case "", PQModeBase, PQModeMonad:
+	case "", PQModeBase, PQModeMonad, PQModeFrame:
 	default:
 		return fmt.Errorf("unsupported pqMode %q", c.PQMode)
 	}
@@ -1327,7 +1333,7 @@ type Rules struct {
 	IsBerlin, IsLondon                                      bool
 	IsMerge, IsShanghai, IsCancun, IsPrague, IsOsaka        bool
 	IsAmsterdam, IsBogota                                   bool
-	IsPQBase, IsPQMonad                                     bool
+	IsPQBase, IsPQMonad, IsPQFrame                          bool
 }
 
 // Rules ensures c's ChainID is not nil.
@@ -1356,5 +1362,6 @@ func (c *ChainConfig) Rules(num *big.Int, isMerge bool, timestamp uint64) Rules 
 		IsBogota:         isMerge && c.IsBogota(num, timestamp),
 		IsPQBase:         c.IsPQBase(),
 		IsPQMonad:        c.IsPQMonad(),
+		IsPQFrame:        c.IsPQFrame(),
 	}
 }

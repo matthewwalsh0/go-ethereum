@@ -283,6 +283,14 @@ var (
 	MLDSA65VerifierAddress        = common.HexToAddress("0x81a4")
 	SLHDSASHA2128sVerifierAddress = common.HexToAddress("0x81a5")
 
+	// Callable precompiles of the PoC PQ verifiers, at addresses distinct
+	// from the claim-only protocol verifiers, active in the "base" and
+	// "frame" PQ modes. Input key || msg || proof as the protocol verifier
+	// with the same low byte, output a 32-byte word 1 when valid.
+	LeanSphincsPrecompileAddress    = common.HexToAddress("0x91a3")
+	MLDSA65PrecompileAddress        = common.HexToAddress("0x91a4")
+	SLHDSASHA2128sPrecompileAddress = common.HexToAddress("0x91a5")
+
 	// FrameTxExpiryVerifier is the expiry verifier contract address
 	// (EIP-8141). The verifier is an ordinary contract deployed by a keyless
 	// transaction; the protocol does not install it.

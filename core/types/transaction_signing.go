@@ -298,7 +298,7 @@ func (s *modernSigner) Sender(tx *Transaction) (common.Address, error) {
 	switch inner := tx.inner.(type) {
 	case *BaseTx:
 		// The sender is named in the transaction; sender_auth is checked
-		// against the Keystore during validation and state transition.
+		// against the account during validation and state transition.
 		if inner.Sender == nil {
 			return common.Address{}, ErrBaseTxSender
 		}

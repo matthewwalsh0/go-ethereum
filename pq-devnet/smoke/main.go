@@ -47,6 +47,7 @@ import (
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/crypto/leansphincs"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/holiman/uint256"
 )
@@ -56,26 +57,25 @@ const (
 	monadChainID = 20143
 	frameChainID = 1337
 
-	keystoreABI = `[
-	  {"type":"function","name":"applySignedAccountChanges","inputs":[{"name":"account","type":"address"},{"name":"batch","type":"tuple","components":[{"name":"channel","type":"uint8"},{"name":"sequence","type":"uint64"},{"name":"changes","type":"tuple[]","components":[{"name":"changeType","type":"uint8"},{"name":"payload","type":"bytes"}]},{"name":"signature","type":"bytes"}]}],"outputs":[]},
-	  {"type":"function","name":"getChangeSequences","inputs":[{"name":"account","type":"address"}],"outputs":[{"name":"","type":"tuple","components":[{"name":"multichain","type":"uint64"},{"name":"localEpoch","type":"uint32"},{"name":"localSequence","type":"uint32"}]}]},
-	  {"type":"function","name":"getActorConfig","inputs":[{"name":"account","type":"address"},{"name":"actorId","type":"bytes32"}],"outputs":[{"name":"","type":"tuple","components":[{"name":"authenticator","type":"address"},{"name":"expiry","type":"uint48"},{"name":"scope","type":"uint16"}]}]}
+	leanABI = `[
+	  {"type":"function","name":"setSigners4337","inputs":[{"name":"signers","type":"tuple[]","components":[{"name":"verifier","type":"address"},{"name":"key","type":"bytes"}]},{"name":"proofs","type":"bytes[]"}],"outputs":[]},
+	  {"type":"function","name":"disableECDSA","inputs":[],"outputs":[]},
+	  {"type":"function","name":"signers","inputs":[],"outputs":[{"name":"","type":"tuple[]","components":[{"name":"verifier","type":"address"},{"name":"key","type":"bytes"}]}]}
 	]`
-
-	changeAuthorizeActor = 0
-	changeRevokeActor    = 1
 )
 
 var (
 	funderKey, _ = crypto.HexToECDSA("ac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80")
 	funder       = crypto.PubkeyToAddress(funderKey.PublicKey)
 
-	keystore        = common.HexToAddress("0x813012Bd8D971928475235BBac6F0488c4A100AC")
 	k1Authenticator = common.BytesToAddress([]byte{0x01})
-	keystoreABIDef  = mustABI(keystoreABI)
+	leanABIDef      = mustABI(leanABI)
+	// PQLeanDeleGator's ECDSA-disabled flag slot.
+	pqStorage = common.HexToHash("0x4f78e5d2813b6e0134fb50b7b3036b6384c6de0f887df3006583a1f8dad8ba00")
 
-	signedAccountChangesTypehash = crypto.Keccak256Hash([]byte("SignedAccountChangeBatch(address account,uint256 chainId,uint64 sequence,AccountChange[] changes)AccountChange(uint8 changeType,bytes payload)"))
-	accountChangeTypehash        = crypto.Keccak256Hash([]byte("AccountChange(uint8 changeType,bytes payload)"))
+	domainTypehash     = crypto.Keccak256Hash([]byte("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"))
+	signerTypehash     = crypto.Keccak256Hash([]byte("Signer(address verifier,bytes key)"))
+	setSignersTypehash = crypto.Keccak256Hash([]byte("SetSigners(Signer[] signers)Signer(address verifier,bytes key)"))
 
 	baseSigner  = types.LatestSigner(pqConfig(baseChainID, params.PQModeBase))
 	monadSigner = types.LatestSigner(pqConfig(monadChainID, params.PQModeMonad))
@@ -87,16 +87,10 @@ type result struct {
 	detail      string
 }
 
-type accountChange struct {
-	ChangeType uint8
-	Payload    []byte
-}
-
-type signedAccountChanges struct {
-	Channel   uint8
-	Sequence  uint64
-	Changes   []accountChange
-	Signature []byte
+// leanSigner is a lean-account signer, as the ABI tuple (verifier, key).
+type leanSigner struct {
+	Verifier common.Address
+	Key      []byte
 }
 
 type rpcClient struct{ url string }
@@ -144,12 +138,12 @@ func main() {
 	}
 }
 
-// Frame PQ: chain ID and deployed contracts.
+// Frame PQ: chain ID, deployed contracts and the callable PQ precompiles.
 func runFrame(c *rpcClient, add func(string, string, string, error)) {
 	add("frame", "eth_chainId = 1337", "", checkChainID(c, frameChainID))
 	contracts, err := loadContracts("frame", "FRAME_CONTRACTS")
 	if err == nil {
-		for _, name := range []string{"Keystore", "MLDSA65Authenticator", "PQEIP7702StatelessDeleGator"} {
+		for _, name := range []string{"FrameHelper", "PQVerifier.ML-DSA-65", "PQLeanDeleGator"} {
 			addr, ok := contracts[name]
 			if !ok {
 				err = fmt.Errorf("%s missing from contracts.txt", name)
@@ -162,9 +156,79 @@ func runFrame(c *rpcClient, add func(string, string, string, error)) {
 		}
 	}
 	add("frame", "contracts.txt deployed", fmt.Sprintf("%d contracts", len(contracts)), err)
+	add(stepResult("frame", "callable precompile 0x91a4 answers 0 to junk", func() (string, error) {
+		out, err := c.ethCall(common.HexToAddress("0x91a4"), make([]byte, 96))
+		if err != nil {
+			return "", err
+		}
+		if !bytes.Equal(out, make([]byte, 32)) {
+			return "", fmt.Errorf("output %x, want a zero word", out)
+		}
+		return "", nil
+	}))
+
+	// EIP-7702 delegation to PQLeanDeleGator plus setSigners4337 of a
+	// leanSPHINCS key, verified in EVM code by LeanSphincsVerifier, as on Hegota,
+	// which has no callable precompiles.
+	add(stepResult("frame", "type 4 delegate + setSigners4337 leanSPHINCS", func() (string, error) {
+		verifier, delegator := contracts["LeanSphincsVerifier"], contracts["PQLeanDeleGator"]
+		if verifier == (common.Address{}) || delegator == (common.Address{}) {
+			return "", fmt.Errorf("missing leanSPHINCS verifier or delegator: %v", contracts)
+		}
+		seed := make([]byte, leansphincs.SeedSize)
+		rand.Read(seed)
+		key, err := leansphincs.GenerateKey(seed, leansphincs.Standard)
+		if err != nil {
+			return "", err
+		}
+		list := []leanSigner{{verifier, key.PublicKey()}}
+		userKey, _ := crypto.GenerateKey()
+		user := crypto.PubkeyToAddress(userKey.PublicKey)
+		digest := setSignersHash(user, frameChainID, list)
+		proof, err := key.Sign(append(digest.Bytes(), make([]byte, leansphincs.MessageSize-32)...))
+		if err != nil {
+			return "", err
+		}
+		signer := types.LatestSignerForChainID(new(big.Int).SetUint64(frameChainID))
+		if _, err := fund(c, signer, frameChainID, user, ether(1)); err != nil {
+			return "", err
+		}
+		auth, err := types.SignSetCode(userKey, types.SetCodeAuthorization{
+			ChainID: *uint256.NewInt(frameChainID), Address: delegator, Nonce: 1,
+		})
+		if err != nil {
+			return "", err
+		}
+		tip, feeCap, err := fees(c)
+		if err != nil {
+			return "", err
+		}
+		tx := types.MustSignNewTx(userKey, signer, &types.SetCodeTx{
+			ChainID: uint256.NewInt(frameChainID), GasTipCap: uint256.MustFromBig(tip),
+			GasFeeCap: uint256.MustFromBig(feeCap), Gas: 2_000_000, To: user, Data: setSigners4337Calldata(list, [][]byte{proof}),
+			AuthList: []types.SetCodeAuthorization{auth},
+		})
+		hash, err := c.sendTx(tx)
+		if err != nil {
+			return "", err
+		}
+		receipt, err := c.waitSuccess(hash)
+		if err != nil {
+			return "", err
+		}
+		code, _ := c.code(user)
+		if !bytes.Equal(code, types.AddressToEIP7702Delegation(delegator)) {
+			return "", fmt.Errorf("user code %x is not a delegation to %s", code, delegator)
+		}
+		if err := checkSigners(c, user, list); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("tx %s gasUsed %v", hash.Hex()[:18], receipt["gasUsed"]), nil
+	}))
 }
 
-// Base PQ: EIP-8130 Base Transactions authenticated by the Keystore.
+// Base PQ: Base Transactions authenticated by the account's lean-account
+// signers in its PQLeanDeleGator storage.
 func runBase(c *rpcClient, add func(string, string, string, error)) {
 	if err := checkChainID(c, baseChainID); err != nil {
 		add("base", "eth_chainId = 84531337", "", err)
@@ -176,9 +240,9 @@ func runBase(c *rpcClient, add func(string, string, string, error)) {
 		add("base", "contracts.txt", "", err)
 		return
 	}
-	mldsaAuth, slhAuth, delegator := contracts["MLDSA65Authenticator"], contracts["SLHDSAAuthenticator"], contracts["EIP7702StatelessDeleGator"]
-	if mldsaAuth == (common.Address{}) || slhAuth == (common.Address{}) || delegator == (common.Address{}) {
-		add("base", "contracts.txt", "", fmt.Errorf("missing authenticators or delegator: %v", contracts))
+	mldsaVerifier, slhVerifier, delegator := contracts["PQVerifier.ML-DSA-65"], contracts["PQVerifier.SLH-DSA-SHA2-128s"], contracts["PQLeanDeleGator"]
+	if mldsaVerifier == (common.Address{}) || slhVerifier == (common.Address{}) || delegator == (common.Address{}) {
+		add("base", "contracts.txt", "", fmt.Errorf("missing verifiers or delegator: %v", contracts))
 		return
 	}
 	add("base", "contracts.txt", fmt.Sprintf("%d contracts", len(contracts)), nil)
@@ -188,6 +252,13 @@ func runBase(c *rpcClient, add func(string, string, string, error)) {
 	recipient := common.Address{0x8a, 0x79}
 	mk := newMLDSAKey()
 	sk := newSLHKey()
+	mldsaSigner := leanSigner{mldsaVerifier, crypto.Keccak256(mk.pk)}
+	slhSigner := leanSigner{slhVerifier, sk.pk}
+	// lean-account signatures: the verifier's proof, pk || signature for ML-DSA-65, the signature for SLH-DSA.
+	mldsaProof := func(h common.Hash) []byte { return append(common.CopyBytes(mk.pk), mk.sign(h[:])...) }
+	slhProof := func(h common.Hash) []byte { return sk.sign(h[:]) }
+	mldsaSender := func(h common.Hash) []byte { return leanAuth(user, mldsaProof(h)) }
+	slhSender := func(h common.Hash) []byte { return leanAuth(user, slhProof(h)) }
 
 	if _, err := fund(c, baseSigner, baseChainID, user, ether(10)); err != nil {
 		add("base", "fund user (type 2)", "", err)
@@ -204,20 +275,11 @@ func runBase(c *rpcClient, add func(string, string, string, error)) {
 		return checkBaseTx(c, hash, user)
 	}))
 
-	// (b) EIP-7702 delegation plus Keystore AuthorizeActor of the ML-DSA-65 and
-	// SLH-DSA keys, signed by the k1 self key.
-	add(stepResult("base", "(b) type 4 delegate + AuthorizeActor ML-DSA-65/SLH-DSA", func() (string, error) {
-		seq, err := localSequence(c, user)
-		if err != nil {
-			return "", err
-		}
-		changes := []accountChange{
-			authorizeActor(crypto.Keccak256Hash(mk.pk), mldsaAuth),
-			authorizeActor(crypto.Keccak256Hash(sk.pk), slhAuth),
-		}
-		digest := changesDigest(user, baseChainID, seq, changes)
-		data := applyCalldata(user, seq, changes, k1Auth(userKey, digest))
-
+	// (b) EIP-7702 delegation to PQLeanDeleGator plus setSigners4337 of the
+	// ML-DSA-65 key, with its proof of possession.
+	add(stepResult("base", "(b) type 4 delegate + setSigners4337 ML-DSA-65", func() (string, error) {
+		list := []leanSigner{mldsaSigner}
+		data := setSigners4337Calldata(list, [][]byte{mldsaProof(setSignersHash(user, baseChainID, list))})
 		nonce, err := c.nonce(user)
 		if err != nil {
 			return "", err
@@ -234,7 +296,7 @@ func runBase(c *rpcClient, add func(string, string, string, error)) {
 		}
 		tx := types.MustSignNewTx(userKey, baseSigner, &types.SetCodeTx{
 			ChainID: uint256.NewInt(baseChainID), Nonce: nonce, GasTipCap: uint256.MustFromBig(tip),
-			GasFeeCap: uint256.MustFromBig(feeCap), Gas: 2_000_000, To: keystore, Data: data,
+			GasFeeCap: uint256.MustFromBig(feeCap), Gas: 2_000_000, To: user, Data: data,
 			AuthList: []types.SetCodeAuthorization{auth},
 		})
 		hash, err := c.sendTx(tx)
@@ -248,23 +310,11 @@ func runBase(c *rpcClient, add func(string, string, string, error)) {
 		if !bytes.Equal(code, types.AddressToEIP7702Delegation(delegator)) {
 			return "", fmt.Errorf("user code %x is not a delegation to %s", code, delegator)
 		}
-		for _, a := range []struct {
-			id   common.Hash
-			auth common.Address
-		}{{crypto.Keccak256Hash(mk.pk), mldsaAuth}, {crypto.Keccak256Hash(sk.pk), slhAuth}} {
-			got, err := actorAuthenticator(c, user, a.id)
-			if err != nil {
-				return "", err
-			}
-			if got != a.auth {
-				return "", fmt.Errorf("actor %s authenticator %s, want %s", a.id, got, a.auth)
-			}
+		if err := checkSigners(c, user, list); err != nil {
+			return "", err
 		}
 		return "tx " + hash.Hex(), nil
 	}))
-
-	mldsaSender := func(h common.Hash) []byte { return append(append(mldsaAuth.Bytes(), mk.pk...), mk.sign(h[:])...) }
-	slhSender := func(h common.Hash) []byte { return append(append(slhAuth.Bytes(), sk.pk...), sk.sign(h[:])...) }
 
 	// (c) ML-DSA-65 Base Transaction.
 	add(stepResult("base", "(c) ML-DSA-65 0x79 transfer", func() (string, error) {
@@ -275,7 +325,22 @@ func runBase(c *rpcClient, add func(string, string, string, error)) {
 		return checkBaseTx(c, hash, user)
 	}))
 
-	// SLH-DSA-SHA2-128s Base Transaction.
+	// (c') Rotation to the SLH-DSA key in an ML-DSA-65 Base Transaction, then
+	// an SLH-DSA-SHA2-128s Base Transaction.
+	add(stepResult("base", "(c') rotate to SLH-DSA via ML-DSA-65 0x79", func() (string, error) {
+		list := []leanSigner{slhSigner}
+		data := setSigners4337Calldata(list, [][]byte{slhProof(setSignersHash(user, baseChainID, list))})
+		hash, err := sendBaseTx(c, user, [][]types.BaseCall{{{To: &user, Data: data}}}, 2_000_000, mldsaSender)
+		if err != nil {
+			return "", err
+		}
+		detail, err := checkBaseTx(c, hash, user)
+		if err != nil {
+			return "", err
+		}
+		return detail, checkSigners(c, user, list)
+	}))
+
 	add(stepResult("base", "(c') SLH-DSA-SHA2-128s 0x79 transfer", func() (string, error) {
 		hash, err := sendBaseTx(c, user, [][]types.BaseCall{{{To: &recipient, Value: uint256.NewInt(3)}}}, 600_000, slhSender)
 		if err != nil {
@@ -284,17 +349,18 @@ func runBase(c *rpcClient, add func(string, string, string, error)) {
 		return checkBaseTx(c, hash, user)
 	}))
 
-	// (d) RevokeActor of the k1 self key through an ML-DSA-65 Base
-	// Transaction, signed by the ML-DSA-65 actor.
-	add(stepResult("base", "(d) RevokeActor self via ML-DSA-65 0x79", func() (string, error) {
-		seq, err := localSequence(c, user)
-		if err != nil {
-			return "", err
+	add(stepResult("base", "(c') ML-DSA-65 0x79 after rotation rejected", func() (string, error) {
+		if _, err := sendBaseTx(c, user, [][]types.BaseCall{{{To: &recipient, Value: uint256.NewInt(1)}}}, 500_000, mldsaSender); err == nil {
+			return "", errors.New("ML-DSA-65 Base Transaction accepted")
+		} else {
+			return "rejected: " + err.Error(), nil
 		}
-		changes := []accountChange{{ChangeType: changeRevokeActor, Payload: common.LeftPadBytes(user.Bytes(), 32)}}
-		digest := changesDigest(user, baseChainID, seq, changes)
-		data := applyCalldata(user, seq, changes, mldsaSender(digest))
-		hash, err := sendBaseTx(c, user, [][]types.BaseCall{{{To: &keystore, Data: data}}}, 2_000_000, mldsaSender)
+	}))
+
+	// (d) disableECDSA through an SLH-DSA Base Transaction.
+	add(stepResult("base", "(d) disableECDSA via SLH-DSA 0x79", func() (string, error) {
+		data := leanABIDef.Methods["disableECDSA"].ID
+		hash, err := sendBaseTx(c, user, [][]types.BaseCall{{{To: &user, Data: data}}}, 600_000, slhSender)
 		if err != nil {
 			return "", err
 		}
@@ -302,18 +368,17 @@ func runBase(c *rpcClient, add func(string, string, string, error)) {
 		if err != nil {
 			return "", err
 		}
-		slot := keystoreAccountStateSlot(user)
 		var word hexutil.Bytes
-		if err := c.call(&word, "eth_getStorageAt", keystore, slot, "latest"); err != nil {
+		if err := c.call(&word, "eth_getStorageAt", user, pqStorage, "latest"); err != nil {
 			return "", err
 		}
-		if len(word) != 32 || word[15]&1 == 0 {
-			return "", fmt.Errorf("REVOKE_DEFAULT_EOA flag not set: %x", []byte(word))
+		if len(word) != 32 || word[31] != 1 {
+			return "", fmt.Errorf("ECDSA-disabled flag not set: %x", []byte(word))
 		}
 		return detail, nil
 	}))
 
-	add(stepResult("base", "(d) type 2 from revoked EOA rejected", func() (string, error) {
+	add(stepResult("base", "(d) type 2 from disabled EOA rejected", func() (string, error) {
 		nonce, err := c.nonce(user)
 		if err != nil {
 			return "", err
@@ -333,7 +398,7 @@ func runBase(c *rpcClient, add func(string, string, string, error)) {
 		}
 	}))
 
-	add(stepResult("base", "(d) k1 0x79 from revoked EOA rejected", func() (string, error) {
+	add(stepResult("base", "(d) k1 0x79 from disabled EOA rejected", func() (string, error) {
 		_, err := sendBaseTx(c, user, [][]types.BaseCall{{{To: &recipient, Value: uint256.NewInt(1)}}}, 300_000,
 			func(h common.Hash) []byte { return k1Auth(userKey, h) })
 		if err == nil {
@@ -342,8 +407,8 @@ func runBase(c *rpcClient, add func(string, string, string, error)) {
 		return "rejected: " + err.Error(), nil
 	}))
 
-	add(stepResult("base", "(d) ML-DSA-65 0x79 still works", func() (string, error) {
-		hash, err := sendBaseTx(c, user, [][]types.BaseCall{{{To: &recipient, Value: uint256.NewInt(4)}}}, 500_000, mldsaSender)
+	add(stepResult("base", "(d) SLH-DSA 0x79 still works", func() (string, error) {
+		hash, err := sendBaseTx(c, user, [][]types.BaseCall{{{To: &recipient, Value: uint256.NewInt(4)}}}, 600_000, slhSender)
 		if err != nil {
 			return "", err
 		}
@@ -540,7 +605,7 @@ func fees(c *rpcClient) (tip, feeCap *big.Int, err error) {
 	return tip, feeCap, nil
 }
 
-// k1Auth is a Keystore sender_auth for the native secp256k1 authenticator:
+// k1Auth is a sender_auth for the native secp256k1 authenticator:
 // address(1) || r || s || v with v in {27, 28}.
 func k1Auth(key *ecdsa.PrivateKey, hash common.Hash) []byte {
 	sig, err := crypto.Sign(hash[:], key)
@@ -551,73 +616,56 @@ func k1Auth(key *ecdsa.PrivateKey, hash common.Hash) []byte {
 	return append(k1Authenticator.Bytes(), sig...)
 }
 
-func authorizeActor(actorID common.Hash, authenticator common.Address) accountChange {
-	// abi.encode(bytes32 actorId, (address authenticator, uint48 expiry, uint16 scope) cfg, bytes policyData)
-	payload := make([]byte, 0, 32*6)
-	payload = append(payload, actorID.Bytes()...)
-	payload = append(payload, common.LeftPadBytes(authenticator.Bytes(), 32)...)
-	payload = append(payload, make([]byte, 64)...)                        // expiry, scope
-	payload = append(payload, common.LeftPadBytes([]byte{5 * 32}, 32)...) // policyData offset
-	payload = append(payload, make([]byte, 32)...)                        // policyData length
-	return accountChange{ChangeType: changeAuthorizeActor, Payload: payload}
+// leanAuth is a sender_auth of the account's own signers: the account as
+// authenticator, then each signer's signature as uint16_be(len) || signature.
+func leanAuth(account common.Address, signatures ...[]byte) []byte {
+	out := common.CopyBytes(account.Bytes())
+	for _, sig := range signatures {
+		out = append(out, byte(len(sig)>>8), byte(len(sig)))
+		out = append(out, sig...)
+	}
+	return out
 }
 
-// changesDigest mirrors Keystore._changesDigest for the local channel.
-func changesDigest(account common.Address, chainID uint64, sequence uint64, changes []accountChange) common.Hash {
+// setSignersHash mirrors PQLeanDeleGator.setSignersHash: lean-account's
+// EIP-712 SetSigners message in the account's LeanAccount domain.
+func setSignersHash(account common.Address, chainID uint64, list []leanSigner) common.Hash {
 	var hashes []byte
-	for _, ch := range changes {
-		hashes = append(hashes, crypto.Keccak256(
-			accountChangeTypehash.Bytes(),
-			common.LeftPadBytes([]byte{ch.ChangeType}, 32),
-			crypto.Keccak256(ch.Payload),
-		)...)
+	for _, s := range list {
+		hashes = append(hashes, crypto.Keccak256(signerTypehash.Bytes(), common.LeftPadBytes(s.Verifier.Bytes(), 32), crypto.Keccak256(s.Key))...)
 	}
-	return crypto.Keccak256Hash(
-		signedAccountChangesTypehash.Bytes(),
-		common.LeftPadBytes(account.Bytes(), 32),
-		common.LeftPadBytes(new(big.Int).SetUint64(chainID).Bytes(), 32),
-		common.LeftPadBytes(new(big.Int).SetUint64(sequence).Bytes(), 32),
-		crypto.Keccak256(hashes),
+	domain := crypto.Keccak256(
+		domainTypehash.Bytes(), crypto.Keccak256([]byte("LeanAccount")), crypto.Keccak256([]byte("1")),
+		common.LeftPadBytes(new(big.Int).SetUint64(chainID).Bytes(), 32), common.LeftPadBytes(account.Bytes(), 32),
 	)
+	structHash := crypto.Keccak256(setSignersTypehash.Bytes(), crypto.Keccak256(hashes))
+	return crypto.Keccak256Hash([]byte{0x19, 0x01}, domain, structHash)
 }
 
-func applyCalldata(account common.Address, sequence uint64, changes []accountChange, signature []byte) []byte {
-	data, err := keystoreABIDef.Pack("applySignedAccountChanges", account, signedAccountChanges{
-		Channel: 0, Sequence: sequence, Changes: changes, Signature: signature,
-	})
+func setSigners4337Calldata(list []leanSigner, proofs [][]byte) []byte {
+	return mustPack("setSigners4337", list, proofs)
+}
+
+// checkSigners compares the account's signers() with the expected list.
+func checkSigners(c *rpcClient, account common.Address, want []leanSigner) error {
+	out, err := c.ethCall(account, mustPack("signers"))
 	if err != nil {
-		panic(err)
+		return err
 	}
-	return data
-}
-
-// localSequence returns the local channel word localEpoch << 32 | localSequence.
-func localSequence(c *rpcClient, account common.Address) (uint64, error) {
-	out, err := c.ethCall(keystore, mustPack("getChangeSequences", account))
+	res, err := leanABIDef.Unpack("signers", out)
 	if err != nil {
-		return 0, err
+		return err
 	}
-	if len(out) != 96 {
-		return 0, fmt.Errorf("getChangeSequences returned %d bytes", len(out))
+	got := *abi.ConvertType(res[0], new([]leanSigner)).(*[]leanSigner)
+	if len(got) != len(want) {
+		return fmt.Errorf("%d signers, want %d", len(got), len(want))
 	}
-	epoch := new(big.Int).SetBytes(out[32:64]).Uint64()
-	seq := new(big.Int).SetBytes(out[64:96]).Uint64()
-	return epoch<<32 | seq, nil
-}
-
-func actorAuthenticator(c *rpcClient, account common.Address, actorID common.Hash) (common.Address, error) {
-	out, err := c.ethCall(keystore, mustPack("getActorConfig", account, actorID))
-	if err != nil {
-		return common.Address{}, err
+	for i := range got {
+		if got[i].Verifier != want[i].Verifier || !bytes.Equal(got[i].Key, want[i].Key) {
+			return fmt.Errorf("signer %d = %s %x, want %s %x", i, got[i].Verifier, got[i].Key, want[i].Verifier, want[i].Key)
+		}
 	}
-	if len(out) < 32 {
-		return common.Address{}, fmt.Errorf("getActorConfig returned %d bytes", len(out))
-	}
-	return common.BytesToAddress(out[:32]), nil
-}
-
-func keystoreAccountStateSlot(account common.Address) common.Hash {
-	return crypto.Keccak256Hash(common.LeftPadBytes(account.Bytes(), 32), common.LeftPadBytes([]byte{1}, 32))
+	return nil
 }
 
 func newMLDSAKey() *mldsaKey {
@@ -776,7 +824,7 @@ func mustABI(def string) abi.ABI {
 }
 
 func mustPack(method string, args ...any) []byte {
-	data, err := keystoreABIDef.Pack(method, args...)
+	data, err := leanABIDef.Pack(method, args...)
 	if err != nil {
 		panic(err)
 	}

@@ -17,6 +17,7 @@
 package core
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"math/big"
@@ -45,9 +46,13 @@ import (
 //	            to != sender                             value_transfer_cost
 //	          + sender_auth_cost
 //
-// sender_auth_cost is 5100 for the native secp256k1 authenticator
-// (address(1)), and otherwise the gas the Keystore authenticateActor
-// STATICCALL used plus 2100.
+// sender_auth is authenticator (20 bytes) || data. The native secp256k1
+// authenticator address(1) takes a 65-byte r || s || v signature by the
+// sender, valid while the sender's ECDSA key is enabled; it costs 5100. The
+// sender itself as authenticator takes lean-account signatures of the
+// signers in the sender's own storage (PQLeanDeleGator): uint16_be(len) ||
+// signature per signer, each checked by an ERC-7913 verify STATICCALL to the
+// signer's verifier. It costs the gas those calls used plus 2100.
 const (
 	BaseTxBaseCost          = 12000
 	BaseTxFirstCallCost     = 2600
@@ -55,7 +60,7 @@ const (
 	BaseTxK1AuthCost        = 5100
 	BaseTxAuthOverhead      = 2100
 
-	// BaseTxAuthGasCap bounds the Keystore authentication STATICCALL.
+	// BaseTxAuthGasCap bounds the verifier STATICCALLs of one sender_auth.
 	BaseTxAuthGasCap = 500_000
 
 	// baseTxMillisThreshold separates validity window values in seconds
@@ -64,37 +69,82 @@ const (
 )
 
 var (
-	// BaseKeystoreAddress is the EIP-8130 Keystore.
-	BaseKeystoreAddress = common.HexToAddress("0x813012Bd8D971928475235BBac6F0488c4A100AC")
+	// BasePQLeanDeleGator is the PQLeanDeleGator implementation whose
+	// EIP-7702 delegations can disable their ECDSA key with a storage flag.
+	BasePQLeanDeleGator = common.HexToAddress("0xF6f5efD8D5926f82E3fB06bC51fdAF621B4A8746")
 
 	// BaseK1Authenticator is the native secp256k1 authenticator selector.
 	BaseK1Authenticator = common.BytesToAddress([]byte{0x01})
 
-	// authenticateActor(address,bytes32,bytes)
-	baseAuthenticateActorSelector = crypto.Keccak256([]byte("authenticateActor(address,bytes32,bytes)"))[:4]
+	// BaseSignerStorage is lean-account's ERC-7201 signer list slot.
+	BaseSignerStorage = common.HexToHash("0x5c08e982f7811d8b28e0836222868ad6f68ac86c2eb628c4952fc30085a29b00")
 
-	ErrBaseTxAuth           = errors.New("base tx: sender authentication failed")
-	ErrBaseTxNotYetValid    = errors.New("base tx: not yet valid")
-	ErrBaseTxExpired        = errors.New("base tx: expired")
-	ErrBaseTxNotSupported   = errors.New("base tx: not supported on this chain")
-	ErrBaseECDSADisabled    = errors.New("ECDSA transactions are disabled for this account by the Keystore")
-	errBaseTxAuthNoKeystore = errors.New("base tx: keystore not deployed")
+	// BasePQStorage is PQLeanDeleGator's ECDSA-disabled flag slot.
+	BasePQStorage = common.HexToHash("0x4f78e5d2813b6e0134fb50b7b3036b6384c6de0f887df3006583a1f8dad8ba00")
+
+	// verify(bytes,bytes32,bytes) of ERC-7913, also its magic value.
+	baseVerifySelector = crypto.Keccak256([]byte("verify(bytes,bytes32,bytes)"))[:4]
+
+	ErrBaseTxAuth         = errors.New("base tx: sender authentication failed")
+	ErrBaseTxNotYetValid  = errors.New("base tx: not yet valid")
+	ErrBaseTxExpired      = errors.New("base tx: expired")
+	ErrBaseTxNotSupported = errors.New("base tx: not supported on this chain")
+	ErrBaseECDSADisabled  = errors.New("ECDSA transactions are disabled for this account")
 )
 
-// BaseKeystoreAccountStateSlot returns the Keystore storage slot holding the
-// AccountState of an account: keccak256(abi.encode(account, uint256(1))).
-func BaseKeystoreAccountStateSlot(account common.Address) common.Hash {
-	var buf [64]byte
-	copy(buf[12:32], account.Bytes())
-	buf[63] = 1
-	return crypto.Keccak256Hash(buf[:])
+// BaseSigner is a lean-account signer: an ERC-7913 verifier and its key.
+type BaseSigner struct {
+	Verifier common.Address
+	Key      []byte
 }
 
-// BaseECDSARevoked reports whether the Keystore disabled the default ECDSA
-// key of an account: bit 0 of its AccountState flags, bit 128 of the word.
+// BaseSigners reads the lean-account signer list from an account's storage.
+func BaseSigners(db vm.StateDB, account common.Address) []BaseSigner {
+	n := db.GetState(account, BaseSignerStorage).Big()
+	if !n.IsUint64() || n.Uint64() > 16 {
+		return nil
+	}
+	base := new(big.Int).SetBytes(crypto.Keccak256(BaseSignerStorage.Bytes()))
+	signers := make([]BaseSigner, n.Uint64())
+	for i := range signers {
+		slot := new(big.Int).Add(base, big.NewInt(int64(2*i)))
+		signers[i].Verifier = common.BytesToAddress(db.GetState(account, common.BigToHash(slot)).Bytes())
+		signers[i].Key = baseReadBytes(db, account, common.BigToHash(slot.Add(slot, common.Big1)))
+	}
+	return signers
+}
+
+// baseReadBytes decodes a Solidity storage `bytes` value.
+func baseReadBytes(db vm.StateDB, account common.Address, slot common.Hash) []byte {
+	word := db.GetState(account, slot)
+	if word[31]&1 == 0 {
+		size := int(word[31] / 2)
+		return common.CopyBytes(word[:size])
+	}
+	length := word.Big()
+	length.Sub(length, common.Big1).Rsh(length, 1)
+	if !length.IsUint64() || length.Uint64() > 4096 {
+		return nil
+	}
+	size := int(length.Uint64())
+	out := make([]byte, 0, size)
+	data := new(big.Int).SetBytes(crypto.Keccak256(slot.Bytes()))
+	for len(out) < size {
+		w := db.GetState(account, common.BigToHash(data))
+		out = append(out, w[:min(32, size-len(out))]...)
+		data.Add(data, common.Big1)
+	}
+	return out
+}
+
+// BaseECDSARevoked reports whether an account disabled its ECDSA key: an
+// EIP-7702 delegation to PQLeanDeleGator with the ECDSA-disabled flag set.
 func BaseECDSARevoked(db vm.StateDB, account common.Address) bool {
-	word := db.GetState(BaseKeystoreAddress, BaseKeystoreAccountStateSlot(account))
-	return word[15]&0x01 != 0
+	addr, ok := types.ParseDelegation(db.GetCode(account))
+	if !ok || addr != BasePQLeanDeleGator {
+		return false
+	}
+	return db.GetState(account, BasePQStorage) != (common.Hash{})
 }
 
 // baseWindowMillis normalizes a validity window bound to milliseconds.
@@ -147,48 +197,94 @@ func BaseTxStaticIntrinsicGas(tx *types.BaseTx, sender common.Address) uint64 {
 	return gas
 }
 
-// baseAuthenticateInput ABI-encodes authenticateActor(sender, hash, auth).
-func baseAuthenticateInput(sender common.Address, hash common.Hash, auth []byte) []byte {
-	padded := (len(auth) + 31) / 32 * 32
-	input := make([]byte, 4+32*4+padded)
-	copy(input, baseAuthenticateActorSelector)
-	copy(input[4+12:4+32], sender.Bytes())
+// baseVerifyInput ABI-encodes verify(key, hash, signature).
+func baseVerifyInput(key []byte, hash common.Hash, sig []byte) []byte {
+	pad := func(n int) int { return (n + 31) / 32 * 32 }
+	input := make([]byte, 4+32*3+32+pad(len(key))+32+pad(len(sig)))
+	copy(input, baseVerifySelector)
+	new(uint256.Int).SetUint64(0x60).PutUint256(input[4:36])
 	copy(input[36:68], hash.Bytes())
-	new(uint256.Int).SetUint64(0x60).PutUint256(input[68:100])
-	new(uint256.Int).SetUint64(uint64(len(auth))).PutUint256(input[100:132])
-	copy(input[132:], auth)
+	sigOffset := 0x60 + 32 + pad(len(key))
+	new(uint256.Int).SetUint64(uint64(sigOffset)).PutUint256(input[68:100])
+	new(uint256.Int).SetUint64(uint64(len(key))).PutUint256(input[100:132])
+	copy(input[132:], key)
+	at := 4 + sigOffset
+	new(uint256.Int).SetUint64(uint64(len(sig))).PutUint256(input[at : at+32])
+	copy(input[at+32:], sig)
 	return input
 }
 
-// AuthenticateBaseTx authenticates sender_auth against the Keystore with a
-// capped STATICCALL to authenticateActor(sender, hash, sender_auth). A
-// revert or a zero actorId fails; any scope is accepted. It returns the
-// sender_auth intrinsic cost.
+// authenticateBaseK1 checks a 65-byte r || s || v signature by the sender.
+func authenticateBaseK1(db vm.StateDB, sender common.Address, hash common.Hash, sig []byte) error {
+	if len(sig) != crypto.SignatureLength {
+		return ErrBaseTxAuth
+	}
+	rsv := common.CopyBytes(sig)
+	if rsv[64] >= 27 {
+		rsv[64] -= 27
+	}
+	pub, err := crypto.SigToPub(hash.Bytes(), rsv)
+	if err != nil || crypto.PubkeyToAddress(*pub) != sender {
+		return ErrBaseTxAuth
+	}
+	if BaseECDSARevoked(db, sender) {
+		return ErrBaseECDSADisabled
+	}
+	return nil
+}
+
+// AuthenticateBaseTx authenticates sender_auth (see the gas schedule) and
+// returns its intrinsic cost.
 func AuthenticateBaseTx(evm *vm.EVM, sender common.Address, hash common.Hash, auth []byte) (uint64, error) {
 	if len(auth) < common.AddressLength {
 		return 0, types.ErrBaseTxSenderAuth
 	}
-	if len(evm.StateDB.GetCode(BaseKeystoreAddress)) == 0 {
-		return 0, errBaseTxAuthNoKeystore
+	authenticator, data := common.BytesToAddress(auth[:common.AddressLength]), auth[common.AddressLength:]
+	switch authenticator {
+	case BaseK1Authenticator:
+		if err := authenticateBaseK1(evm.StateDB, sender, hash, data); err != nil {
+			return 0, err
+		}
+		return BaseTxK1AuthCost, nil
+	case sender:
+	default:
+		return 0, fmt.Errorf("%w: unknown authenticator %v", ErrBaseTxAuth, authenticator)
 	}
-	budget := vm.NewGasBudget(BaseTxAuthGasCap, 0)
-	ret, left, err := evm.StaticCall(sender, BaseKeystoreAddress, baseAuthenticateInput(sender, hash, auth), budget)
-	if err != nil {
-		return 0, fmt.Errorf("%w: %v", ErrBaseTxAuth, err)
+	signers := BaseSigners(evm.StateDB, sender)
+	if len(signers) == 0 {
+		return 0, fmt.Errorf("%w: no signers", ErrBaseTxAuth)
 	}
-	if len(ret) < 64 || common.BytesToHash(ret[:32]) == (common.Hash{}) {
+	initial := vm.NewGasBudget(BaseTxAuthGasCap, 0)
+	budget := initial
+	offset := 0
+	for _, signer := range signers {
+		if len(data) < offset+2 {
+			return 0, ErrBaseTxAuth
+		}
+		end := offset + 2 + (int(data[offset])<<8 | int(data[offset+1]))
+		if len(data) < end || len(signer.Key) == 0 {
+			return 0, ErrBaseTxAuth
+		}
+		ret, left, err := evm.StaticCall(sender, signer.Verifier, baseVerifyInput(signer.Key, hash, data[offset+2:end]), budget)
+		budget = left
+		if err != nil {
+			return 0, fmt.Errorf("%w: %v", ErrBaseTxAuth, err)
+		}
+		if len(ret) != 32 || !bytes.Equal(ret[:4], baseVerifySelector) || !bytes.Equal(ret[4:], make([]byte, 28)) {
+			return 0, ErrBaseTxAuth
+		}
+		offset = end
+	}
+	if offset != len(data) {
 		return 0, ErrBaseTxAuth
 	}
-	if common.BytesToAddress(auth[:common.AddressLength]) == BaseK1Authenticator {
-		return BaseTxK1AuthCost, nil
-	}
-	return left.Used(budget) + BaseTxAuthOverhead, nil
+	return budget.Used(initial) + BaseTxAuthOverhead, nil
 }
 
 // ValidatePQBaseTx runs the stateful checks of the "base" PQ mode for the
-// transaction pool against a copy of the head state: the Keystore
+// transaction pool against a copy of the head state: the sender_auth
 // authentication, validity window and intrinsic gas of a Base Transaction,
-// and the Keystore ECDSA revocation of the sender of any other transaction.
+// and the ECDSA revocation of the sender of any other transaction.
 func ValidatePQBaseTx(config *params.ChainConfig, head *types.Header, statedb *state.StateDB, tx *types.Transaction, from common.Address) error {
 	if !config.IsPQBase() {
 		return nil
@@ -236,8 +332,7 @@ func ValidatePQBaseTx(config *params.ChainConfig, head *types.Header, statedb *s
 	return nil
 }
 
-// executeBase runs a Base Transaction: authenticate the sender with the
-// Keystore, buy gas, consume the nonce and run the call phases in order. A
+// executeBase runs a Base Transaction: authenticate the sender, buy gas, consume the nonce and run the call phases in order. A
 // phase is atomic: if any of its calls fails, the phase is reverted and no
 // later phase runs. The receipt succeeds only if every phase succeeded.
 func (st *stateTransition) executeBase(rules params.Rules) (*ExecutionResult, error) {

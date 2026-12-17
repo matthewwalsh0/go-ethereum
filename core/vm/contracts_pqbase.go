@@ -24,22 +24,31 @@ import (
 )
 
 // precompiledContractsPQBase is the Osaka set plus the PQ signature verifiers
-// as callable precompiles, active in the "base" PQ mode.
+// as callable precompiles, active in the "base" PQ mode. The "frame" PQ mode
+// adds the same callable precompiles to the Bogota set, whose claim-only
+// protocol verifiers stay untouched at their own addresses.
 var (
-	precompiledContractsPQBase = maps.Clone(PrecompiledContractsOsaka)
-	precompiledAddressesPQBase []common.Address
+	precompiledContractsPQBase   = maps.Clone(PrecompiledContractsOsaka)
+	precompiledAddressesPQBase   []common.Address
+	precompiledContractsPQFrame  = maps.Clone(precompiledContractsBogota)
+	precompiledAddressesPQFrame  []common.Address
+	pqCallablePrecompileVerifier = map[common.Address]ProtocolVerifier{
+		params.LeanSphincsPrecompileAddress:    {Gas: params.LeanSphincsVerifierGas, Verify: leanSphincsVerifier},
+		params.MLDSA65PrecompileAddress:        {Gas: params.MLDSA65VerifierGas, Verify: mldsa65Verifier},
+		params.SLHDSASHA2128sPrecompileAddress: {Gas: params.SLHDSASHA2128sVerifierGas, Verify: slhdsaSHA2128sVerifier},
+	}
 )
 
 func init() {
-	for addr, v := range map[common.Address]ProtocolVerifier{
-		params.LeanSphincsVerifierAddress:    {Gas: params.LeanSphincsVerifierGas, Verify: leanSphincsVerifier},
-		params.MLDSA65VerifierAddress:        {Gas: params.MLDSA65VerifierGas, Verify: mldsa65Verifier},
-		params.SLHDSASHA2128sVerifierAddress: {Gas: params.SLHDSASHA2128sVerifierGas, Verify: slhdsaSHA2128sVerifier},
-	} {
+	for addr, v := range pqCallablePrecompileVerifier {
 		precompiledContractsPQBase[addr] = &pqVerifierPrecompile{verifier: v}
+		precompiledContractsPQFrame[addr] = &pqVerifierPrecompile{verifier: v}
 	}
 	for k := range precompiledContractsPQBase {
 		precompiledAddressesPQBase = append(precompiledAddressesPQBase, k)
+	}
+	for k := range precompiledContractsPQFrame {
+		precompiledAddressesPQFrame = append(precompiledAddressesPQFrame, k)
 	}
 }
 

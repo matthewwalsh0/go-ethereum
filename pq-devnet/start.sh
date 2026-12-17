@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # EXPERIMENTAL. Runs a local single-node hegota-devnet-0 dev chain for the MetaMask post-quantum accounts proof of
 # concept: chain ID 1337, blocks mined on demand when transactions arrive, Amsterdam and Bogota from genesis, with the
-# ML-DSA-65 (0x81a4) and SLH-DSA-SHA2-128s (0x81a5) protocol verifiers next to the EIP-8141 ones. The genesis funds
+# ML-DSA-65 (0x81a4) and SLH-DSA-SHA2-128s (0x81a5) protocol verifiers next to the EIP-8141 ones, and the PQ verifiers
+# as callable precompiles (0x91a3-0x91a5, pqMode "frame"). The genesis funds
 # 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266 (Foundry test key 0) and includes the system contracts of geth --dev,
 # among them the deterministic CREATE2 deployer, the EIP-8141 expiry verifier and the EIP-8483 predeploys.
 # Builds geth first when run from a checkout.
 #
-# GENESIS selects another chain: genesis-base.json emulates Base (chain ID 84531337, EIP-8130 transactions of type
+# GENESIS selects another chain: genesis-base.json emulates Base (chain ID 84531337, Base transactions of type
 # 0x79) and genesis-monad.json emulates Monad (chain ID 20143, type 0x40 transactions). Both run up to Amsterdam,
 # without Bogota. Run each chain with its own DATADIR and ports.
 #
