@@ -72,7 +72,7 @@ for chain in ${PQ_CHAINS//,/ }; do
   fi
   # Only the "<name> <address>" lines; other messages stay in the build log.
   grep -E '^[A-Za-z0-9_.-]+ 0x[0-9a-fA-F]{40}$' /tmp/deploy-$chain.log > /tmp/contracts-$chain.txt || true
-  kill -INT $geth
+  kill -INT $geth || { tail -n 50 /tmp/geth-$chain.log; exit 1; }
   wait $geth || true
   cp /tmp/contracts-$chain.txt /snapshot/$chain/contracts.txt
   cat /proc/sys/kernel/random/uuid > /snapshot/$chain/id
