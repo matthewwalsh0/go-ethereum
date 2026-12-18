@@ -188,6 +188,30 @@ func (tx *Transaction) MarshalJSON() ([]byte, error) {
 		enc.MaxFee = (*hexutil.Big)(itx.Fees.MaxFee.ToBig())
 		enc.MaxPriorityFeePerGas = (*hexutil.Big)(itx.Fees.MaxPriorityFeePerGas.ToBig())
 		enc.BlobVersionedHashes = itx.BlobVersionedHashes
+	case *BaseTx:
+		enc.ChainID = (*hexutil.Big)(itx.ChainID)
+		enc.Nonce = (*hexutil.Uint64)(&itx.NonceSequence)
+		enc.Sender = itx.Sender
+		enc.To = tx.To()
+		enc.Gas = (*hexutil.Uint64)(&itx.Gas)
+		enc.MaxFeePerGas = (*hexutil.Big)(itx.GasFeeCap)
+		enc.MaxPriorityFeePerGas = (*hexutil.Big)(itx.GasTipCap)
+		enc.Value = (*hexutil.Big)(tx.Value())
+	case *MonadTx:
+		enc.ChainID = (*hexutil.Big)(tx.ChainId())
+		enc.Nonce = (*hexutil.Uint64)(&itx.Nonce)
+		enc.Sender = itx.Sender
+		enc.To = tx.To()
+		enc.Gas = (*hexutil.Uint64)(&itx.Gas)
+		enc.MaxFeePerGas = (*hexutil.Big)(tx.GasFeeCap())
+		enc.MaxPriorityFeePerGas = (*hexutil.Big)(tx.GasTipCap())
+		enc.Value = (*hexutil.Big)(tx.Value())
+		enc.Input = (*hexutil.Bytes)(&itx.Data)
+		if itx.HasAccessList {
+			enc.AccessList = &itx.AccessList
+		}
+		v, r, s := tx.RawSignatureValues()
+		enc.V, enc.R, enc.S = (*hexutil.Big)(v), (*hexutil.Big)(r), (*hexutil.Big)(s)
 	}
 	return json.Marshal(&enc)
 }

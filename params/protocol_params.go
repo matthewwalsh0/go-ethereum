@@ -48,6 +48,10 @@ const (
 	LeanSphincsPublicKeyLength = 36
 	LeanSphincsSignatureLength = 5646
 
+	// Gas of the PoC protocol verifiers, not part of EIP-8141.
+	MLDSA65VerifierGas        uint64 = 6500
+	SLHDSASHA2128sVerifierGas uint64 = 30000
+
 	MaximumExtraDataSize  uint64 = 32    // Maximum size extra data may be after Genesis.
 	CallValueTransferGas  uint64 = 9000  // Paid for CALL when the value transfer is non-zero.
 	CallNewAccountGas     uint64 = 25000 // Paid for CALL when the destination address didn't exist prior.
@@ -273,6 +277,19 @@ var (
 	// one directly can invoke the verifier; every message call to it halts.
 	Secp256k1VerifierAddress   = common.HexToAddress("0x81a1")
 	LeanSphincsVerifierAddress = common.HexToAddress("0x81a3")
+
+	// Claim-only addresses of the PoC protocol verifiers, not part of
+	// EIP-8141: ML-DSA-65 (FIPS 204) and SLH-DSA-SHA2-128s (FIPS 205).
+	MLDSA65VerifierAddress        = common.HexToAddress("0x81a4")
+	SLHDSASHA2128sVerifierAddress = common.HexToAddress("0x81a5")
+
+	// Callable precompiles of the PoC PQ verifiers, at addresses distinct
+	// from the claim-only protocol verifiers, active in the "base" and
+	// "frame" PQ modes. Input key || msg || proof as the protocol verifier
+	// with the same low byte, output a 32-byte word 1 when valid.
+	LeanSphincsPrecompileAddress    = common.HexToAddress("0x91a3")
+	MLDSA65PrecompileAddress        = common.HexToAddress("0x91a4")
+	SLHDSASHA2128sPrecompileAddress = common.HexToAddress("0x91a5")
 
 	// FrameTxExpiryVerifier is the expiry verifier contract address
 	// (EIP-8141). The verifier is an ordinary contract deployed by a keyless

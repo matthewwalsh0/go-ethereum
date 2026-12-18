@@ -223,6 +223,10 @@ func (tx *Transaction) decodeTyped(b []byte) (TxData, error) {
 		inner = new(SetCodeTx)
 	case FrameTxType:
 		inner = new(FrameTx)
+	case BaseTxType:
+		inner = new(BaseTx)
+	case MonadTxType:
+		inner = new(MonadTx)
 	default:
 		return nil, ErrTxTypeNotSupported
 	}
@@ -240,6 +244,9 @@ func validateDecoded(inner TxData) error {
 		// Frame transactions carry no ECDSA signature values, and their
 		// chain ID is a uint256 by construction.
 		return nil
+	}
+	if inner.txType() == BaseTxType && inner.chainID().BitLen() > 256 {
+		return errOversizedSigValue
 	}
 	v, r, s := inner.rawSignatureValues()
 	if v.BitLen() > 256 || r.BitLen() > 256 || s.BitLen() > 256 {
@@ -600,6 +607,20 @@ func (tx *Transaction) SetCodeAuthorizations() []SetCodeAuthorization {
 		return nil
 	}
 	return setcodetx.AuthList
+}
+
+// BaseTxData returns the payload of a Base Transaction, nil otherwise. The
+// result must not be modified.
+func (tx *Transaction) BaseTxData() *BaseTx {
+	inner, _ := tx.inner.(*BaseTx)
+	return inner
+}
+
+// MonadTxData returns the payload of a type 0x40 transaction, nil
+// otherwise. The result must not be modified.
+func (tx *Transaction) MonadTxData() *MonadTx {
+	inner, _ := tx.inner.(*MonadTx)
+	return inner
 }
 
 // Frames returns the frames of a frame transaction, nil otherwise.

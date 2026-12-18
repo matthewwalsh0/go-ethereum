@@ -40,6 +40,10 @@ type ProtocolVerifier struct {
 var protocolVerifiersBogota = map[common.Address]ProtocolVerifier{
 	params.Secp256k1VerifierAddress:   {Gas: params.Secp256k1VerifierGas, Verify: secp256k1Verifier},
 	params.LeanSphincsVerifierAddress: {Gas: params.LeanSphincsVerifierGas, Verify: leanSphincsVerifier},
+
+	// PoC protocol verifiers, not part of EIP-8141.
+	params.MLDSA65VerifierAddress:        {Gas: params.MLDSA65VerifierGas, Verify: mldsa65Verifier},
+	params.SLHDSASHA2128sVerifierAddress: {Gas: params.SLHDSASHA2128sVerifierGas, Verify: slhdsaSHA2128sVerifier},
 }
 
 // LookupProtocolVerifier returns the protocol verifier at addr under the

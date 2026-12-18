@@ -351,7 +351,29 @@ type ChainConfig struct {
 	Ethash             *EthashConfig       `json:"ethash,omitempty"`
 	Clique             *CliqueConfig       `json:"clique,omitempty"`
 	BlobScheduleConfig *BlobScheduleConfig `json:"blobSchedule,omitempty"`
+
+	// PQMode selects a post-quantum devnet emulation mode: "" (none), "base"
+	// (EIP-8130 subset, tx type 0x79), "monad" (type 0x40 flex auth) or
+	// "frame" (EIP-8141 with the PQ verifiers also as callable precompiles).
+	PQMode string `json:"pqMode,omitempty"`
 }
+
+// Post-quantum devnet emulation modes.
+const (
+	PQModeBase  = "base"
+	PQModeMonad = "monad"
+	PQModeFrame = "frame"
+)
+
+// IsPQBase reports whether the chain emulates Base's EIP-8130 subset.
+func (c *ChainConfig) IsPQBase() bool { return c != nil && c.PQMode == PQModeBase }
+
+// IsPQFrame reports whether the chain adds callable PQ verifier precompiles
+// to EIP-8141 frame transactions.
+func (c *ChainConfig) IsPQFrame() bool { return c != nil && c.PQMode == PQModeFrame }
+
+// IsPQMonad reports whether the chain emulates Monad's type 0x40 transactions.
+func (c *ChainConfig) IsPQMonad() bool { return c != nil && c.PQMode == PQModeMonad }
 
 // EthashConfig is the consensus engine configs for proof-of-work based sealing.
 type EthashConfig struct{}
@@ -489,6 +511,9 @@ func (c *ChainConfig) Description() string {
 		network = "unknown"
 	}
 	banner += fmt.Sprintf("Chain ID:  %v (%s)\n", c.ChainID, network)
+	if c.PQMode != "" {
+		banner += fmt.Sprintf("PQ mode:   %s\n", c.PQMode)
+	}
 	switch {
 	case c.Ethash != nil:
 		banner += "Consensus: Beacon (proof-of-stake), merged from Ethash (proof-of-work)\n"
@@ -806,6 +831,11 @@ func (c *ChainConfig) CheckCompatible(newcfg *ChainConfig, height uint64, time u
 // CheckConfigForkOrder checks that we don't "skip" any forks, geth isn't pluggable enough
 // to guarantee that forks can be implemented in a different order than on official networks
 func (c *ChainConfig) CheckConfigForkOrder() error {
+	switch c.PQMode {
+	case "", PQModeBase, PQModeMonad, PQModeFrame:
+	default:
+		return fmt.Errorf("unsupported pqMode %q", c.PQMode)
+	}
 	type fork struct {
 		name      string
 		block     *big.Int // forks up to - and including the merge - were defined with block numbers
@@ -1303,6 +1333,7 @@ type Rules struct {
 	IsBerlin, IsLondon                                      bool
 	IsMerge, IsShanghai, IsCancun, IsPrague, IsOsaka        bool
 	IsAmsterdam, IsBogota                                   bool
+	IsPQBase, IsPQMonad, IsPQFrame                          bool
 }
 
 // Rules ensures c's ChainID is not nil.
@@ -1329,5 +1360,8 @@ func (c *ChainConfig) Rules(num *big.Int, isMerge bool, timestamp uint64) Rules 
 		IsOsaka:          isMerge && c.IsOsaka(num, timestamp),
 		IsAmsterdam:      isMerge && c.IsAmsterdam(num, timestamp),
 		IsBogota:         isMerge && c.IsBogota(num, timestamp),
+		IsPQBase:         c.IsPQBase(),
+		IsPQMonad:        c.IsPQMonad(),
+		IsPQFrame:        c.IsPQFrame(),
 	}
 }

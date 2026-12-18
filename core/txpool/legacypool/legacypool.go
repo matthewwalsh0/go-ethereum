@@ -301,6 +301,10 @@ func (pool *LegacyPool) FilterType(kind byte) bool {
 	switch kind {
 	case types.LegacyTxType, types.AccessListTxType, types.DynamicFeeTxType, types.SetCodeTxType:
 		return true
+	case types.BaseTxType:
+		return pool.chainconfig.IsPQBase()
+	case types.MonadTxType:
+		return pool.chainconfig.IsPQMonad()
 	default:
 		return false
 	}
@@ -528,8 +532,9 @@ func (pool *LegacyPool) ValidateTxBasics(tx *types.Transaction) error {
 			1<<types.AccessListTxType |
 			1<<types.DynamicFeeTxType |
 			1<<types.SetCodeTxType,
-		MaxSize: txMaxSize,
-		MinTip:  pool.gasTip.Load().ToBig(),
+		AcceptPQ: true,
+		MaxSize:  txMaxSize,
+		MinTip:   pool.gasTip.Load().ToBig(),
 	}
 	return txpool.ValidateTransaction(tx, pool.currentHead.Load(), pool.signer, opts)
 }
@@ -559,6 +564,12 @@ func (pool *LegacyPool) validateTx(tx *types.Transaction) error {
 	}
 	if err := txpool.ValidateTransactionWithState(tx, pool.signer, opts); err != nil {
 		return err
+	}
+	if pool.chainconfig.IsPQBase() {
+		from, _ := types.Sender(pool.signer, tx) // validated
+		if err := core.ValidatePQBaseTx(pool.chainconfig, pool.currentHead.Load(), pool.currentState.Copy(), tx, from); err != nil {
+			return err
+		}
 	}
 	return pool.validateAuth(tx)
 }
